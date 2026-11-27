@@ -14,6 +14,9 @@ class FakeProfile:
 
 
 class FakeIndexSync:
+    def ensure_structure_pages(self, profile=None):
+        return [], []
+
     def sync_after_publish(self, title, markdown, parent_title=None):
         self.title = title
         self.markdown = markdown

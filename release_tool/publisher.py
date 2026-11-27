@@ -75,6 +75,11 @@ class ReleasePublisher:
             self._progress(progress, "release", "running")
             self._log(logs, "检查项目 Wiki 发布结构")
             index_sync, profile = ensure_release_structure_ready(self.client, form.project_id, logs)
+            created_pages, linked_pages = index_sync.ensure_structure_pages(profile)
+            if created_pages:
+                self._log(logs, "已生成缺失的 Wiki 结构页面：" + "、".join(created_pages))
+            if linked_pages:
+                self._log(logs, "已为结构页面补上父页面：" + "、".join(linked_pages))
             if self._is_inline_profile(profile):
                 return self._publish_locked_inline(form, index_sync, profile, logs, progress, plan)
             self._log(logs, f"项目发布结构：{profile.mode}")

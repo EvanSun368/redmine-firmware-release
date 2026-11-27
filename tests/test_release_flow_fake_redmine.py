@@ -3,6 +3,7 @@ import unittest
 from fake_redmine import FakeRedmineClient
 from release_tool.index_sync import IndexSync
 from release_tool.publisher import ReleasePublisher
+from release_tool.redmine_api import RedmineError
 from release_tool.release_page import ReleaseForm, build_inline_release_block, build_release_markdown, inline_ref
 from release_tool.release_planner import ReleasePlanner
 
@@ -211,6 +212,72 @@ class ReleaseFlowFakeRedmineTest(unittest.TestCase):
         client = self.seed_inline()
         ReleasePublisher(client).publish(form())
         self.assertEqual(IndexSync(client, "dp5x").refresh_all(), 1)
+
+    def test_ensure_structure_pages_creates_missing_multi_pages_once(self):
+        client = FakeRedmineClient()
+        client.seed_page("Release_Tool_Config", INLINE_CONFIG)
+
+        created, linked = IndexSync(client, "dp5x").ensure_structure_pages()
+
+        self.assertEqual(created, ["Release_Notes", "Release_Notes_Regular"])
+        self.assertEqual(linked, [])
+        self.assertEqual(client.wiki_puts, ["Release_Notes", "Release_Notes_Regular"])
+        self.assertEqual(client.pages["Release_Notes_Regular"]["parent"]["title"], "Release_Notes")
+        self.assertIn("常规版本 (5X)", client.pages["Release_Notes_Regular"]["text"])
+        self.assertEqual(client.wiki_start_page, "Release_Notes")
+        self.assertEqual(IndexSync(client, "dp5x").ensure_structure_pages(), ([], []))
+        self.assertEqual(client.pages["Release_Notes"]["version"], 1)
+
+    def test_ensure_structure_pages_keeps_existing_text_and_links_missing_parent(self):
+        client = FakeRedmineClient()
+        client.seed_page("Release_Tool_Config", INLINE_CONFIG)
+        client.seed_page("Release_Notes", "keep main\n")
+        client.seed_page("Release_Notes_Regular", "keep model\n")
+
+        created, linked = IndexSync(client, "dp5x").ensure_structure_pages()
+
+        self.assertEqual(created, [])
+        self.assertEqual(linked, ["Release_Notes_Regular"])
+        self.assertEqual(client.pages["Release_Notes"]["text"], "keep main\n")
+        self.assertEqual(client.pages["Release_Notes_Regular"]["text"], "keep model\n")
+        self.assertEqual(client.pages["Release_Notes_Regular"]["parent"]["title"], "Release_Notes")
+        self.assertEqual(client.wiki_start_page, "Wiki")
+
+    def test_ensure_split_pages_parent_model_list_under_hub(self):
+        client = FakeRedmineClient()
+        client.seed_page("Release_Tool_Config", PAGE_CONFIG)
+
+        created, linked = IndexSync(client, "dp5x").ensure_structure_pages()
+
+        self.assertEqual(created, ["Release_Notes", "Release_Notes_Regular", "Release_Notes_Regular_List"])
+        self.assertEqual(linked, [])
+        self.assertEqual(client.pages["Release_Notes_Regular"]["parent"]["title"], "Release_Notes")
+        self.assertEqual(client.pages["Release_Notes_Regular_List"]["parent"]["title"], "Release_Notes_Regular")
+
+    def test_ensure_rejects_invalid_page_title_before_writing(self):
+        client = FakeRedmineClient()
+        client.seed_page(
+            "Release_Tool_Config",
+            INLINE_CONFIG.replace("main_page: Release_Notes", "main_page: Release Notes"),
+        )
+
+        with self.assertRaises(RedmineError):
+            IndexSync(client, "dp5x").ensure_structure_pages()
+
+        self.assertEqual(list(client.pages), ["Release_Tool_Config"])
+
+    def test_new_multi_publish_creates_parent_before_model_page(self):
+        client = FakeRedmineClient()
+        client.seed_page("Release_Tool_Config", INLINE_CONFIG)
+        client.seed_version("V1.0.0", 1)
+        logs: list[str] = []
+
+        title = ReleasePublisher(client).publish(form(), logs)
+
+        self.assertEqual(title, inline_ref("Release_Notes_Regular", "V1.0.0"))
+        self.assertEqual(client.pages["Release_Notes_Regular"]["parent"]["title"], "Release_Notes")
+        self.assertIn("<!-- RELEASE_INLINE_BEGIN:V1.0.0 -->", client.pages["Release_Notes_Regular"]["text"])
+        self.assertTrue(any("已生成缺失的 Wiki 结构页面：Release_Notes、Release_Notes_Regular" in line for line in logs))
 
     def test_inline_list_uses_configured_category_for_underscored_models(self):
         client = FakeRedmineClient()

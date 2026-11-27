@@ -79,6 +79,7 @@ def register_wiki_config_routes(app: FastAPI) -> None:
     ) -> Dict[str, Any]:
         _require_admin(session)
         sync = IndexSync(client, project_id)
+        created, linked = sync.ensure_structure_pages()
         preview = sync.preview_refresh_all()
         updated_count = sync.refresh_all()
         invalidate_release_rows(project_id)
@@ -86,7 +87,10 @@ def register_wiki_config_routes(app: FastAPI) -> None:
             "ok": True,
             "updated_release_count": updated_count,
             "preview": preview,
-            "message": f"已按当前 Release_Tool_Config 重建索引，处理 Release {updated_count} 个。",
+            "message": (
+                f"已按当前 Release_Tool_Config 重建索引，处理 Release {updated_count} 个。"
+                f"{sync.structure_page_status(created, linked)}"
+            ),
         }
 
     @app.post("/api/wiki-config/{project_id}/convert-preview")
@@ -156,11 +160,19 @@ def register_wiki_config_routes(app: FastAPI) -> None:
             version=(current or {}).get("version"),
         )
         invalidate_release_rows(project_id)
+        sync = IndexSync(client, project_id)
+        created, linked = sync.ensure_structure_pages()
+        status = sync.structure_page_status(created, linked)
         record_audit(
             actor=session.get("user_login", ""),
             action="wiki_config_updated",
             target_type="wiki_config",
             target_id=project_id,
-            details={"message": msg, "text_length": len(payload.text or "")},
+            details={
+                "message": msg,
+                "text_length": len(payload.text or ""),
+                "created_pages": created,
+                "linked_pages": linked,
+            },
         )
-        return {"message": f"已保存到 {CONFIG_PAGE_TITLE}。{msg}"}
+        return {"message": f"已保存到 {CONFIG_PAGE_TITLE}。{msg} {status}"}

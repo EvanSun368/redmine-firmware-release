@@ -89,7 +89,7 @@
 
         <aside class="structure-preview-panel">
           <div class="section-title">结构预览</div>
-          <p class="preview-caption">保存后，工具会按下列关系维护 Wiki 页面。</p>
+          <p class="preview-caption">保存后写入配置，并生成还没有的主页面和型号页。已有页面内容不会覆盖。</p>
           <div class="wiki-tree">
             <div class="tree-node tree-root">
               <span class="node-type">主页面</span>
@@ -144,7 +144,7 @@
       </el-collapse>
 
       <div class="toolbar save-actions">
-        <el-button type="primary" @click="save">保存结构到项目 Wiki</el-button>
+        <el-button type="primary" @click="save">保存结构并生成缺失页面</el-button>
         <el-button :loading="previewing" @click="previewRefresh">预览重建索引</el-button>
         <el-button type="warning" :loading="refreshing" @click="refreshIndex">确认重建索引</el-button>
       </div>

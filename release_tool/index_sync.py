@@ -23,6 +23,7 @@ from .wiki_config import CONFIG_PAGE_TITLE, ConfigCategory, parse_release_wiki_c
 SYNC_BEGIN = "<!-- RELEASE_SYNC_BEGIN -->"
 SYNC_END = "<!-- RELEASE_SYNC_END -->"
 MAIN_RECENT_LIMIT = 5
+_WIKI_TITLE_RE = re.compile(r"^[^,./?;|\s]+$")
 
 CATEGORY_META = {
     "Regular": {"title": "常规版本 (5X)", "hub": "Release_Notes_Regular"},
@@ -56,6 +57,60 @@ class IndexSync:
         self._wiki_index: list[dict[str, Any]] | None = None
         self._page_cache: dict[str, dict[str, Any] | None] = {}
         self._profile_cache: WikiProfile | None = None
+
+    def ensure_structure_pages(self, profile: WikiProfile | None = None) -> tuple[list[str], list[str]]:
+        """创建配置里还不存在的主页面和型号页。
+
+        已有页面的正文保持不变。已有页面没有父页面时，只补上配置要求的父页面。
+        返回 (新创建的页面, 补上父页面的已有页面)。
+        """
+        profile = profile or self.discover_profile()
+        created: list[str] = []
+        linked: list[str] = []
+        for spec in self._structure_page_specs(profile):
+            title = spec["title"]
+            parent = spec["parent"]
+            page = self._get_page(title)
+            if page is None:
+                self._put_page(
+                    title,
+                    spec["text"],
+                    "create release structure",
+                    parent_title=parent,
+                    is_start_page=bool(spec["start"]),
+                )
+                created.append(title)
+                continue
+            current_parent = str(((page.get("parent") or {}).get("title") or "")).strip()
+            if parent and not current_parent:
+                self._put_page(
+                    title,
+                    str(page.get("text") or "") or spec["text"],
+                    "set release structure parent",
+                    parent_title=parent,
+                    page=page,
+                )
+                linked.append(title)
+        return created, linked
+
+    def missing_structure_page_titles(self, profile: WikiProfile | None = None) -> list[str]:
+        profile = profile or self.discover_profile()
+        missing: list[str] = []
+        for spec in self._structure_page_specs(profile):
+            title = spec["title"]
+            if title not in missing and self._get_page(title) is None:
+                missing.append(title)
+        return missing
+
+    def structure_page_status(self, created: list[str], linked: list[str]) -> str:
+        parts: list[str] = []
+        if created:
+            parts.append("已生成缺失页面：" + "、".join(created))
+        if linked:
+            parts.append("已补上父页面：" + "、".join(linked))
+        if not parts:
+            return "结构页面已存在。"
+        return "。".join(parts) + "。"
 
     def sync_after_publish(self, page_title: str, page_text: str, parent_title: str | None = None) -> None:
         self._page_cache[page_title] = {
@@ -141,6 +196,7 @@ class IndexSync:
 
         if not items:
             warnings.append("当前项目没有找到 Release 页面，执行重建不会更新索引。")
+            self._note_missing_structure_pages(profile, warnings)
             return {
                 "pages_to_update": [],
                 "parents_to_update": [],
@@ -196,12 +252,109 @@ class IndexSync:
                         }
                     )
 
+        self._note_missing_structure_pages(profile, warnings)
         return {
             "pages_to_update": pages_to_update,
             "parents_to_update": parents_to_update,
             "uncategorized": uncategorized,
             "warnings": warnings,
         }
+
+    def _note_missing_structure_pages(self, profile: WikiProfile, warnings: list[str]) -> None:
+        missing = self.missing_structure_page_titles(profile)
+        if not missing:
+            return
+        warnings.append(
+            "尚未创建结构页面："
+            + "、".join(missing)
+            + "。保存结构或重建索引时会生成这些页面，已有页面不会覆盖。"
+        )
+
+    def _structure_page_specs(self, profile: WikiProfile) -> list[dict[str, Any]]:
+        main = self._check_wiki_title(profile.main_page)
+        specs: list[dict[str, Any]] = [
+            {
+                "title": main,
+                "parent": None,
+                "text": self._empty_main_text(profile),
+                "start": True,
+            }
+        ]
+        if profile.mode != "multi_list":
+            return specs
+        inline = self._is_inline_profile(profile)
+        for category in profile.categories:
+            hub = self._check_wiki_title(category.hub)
+            list_page = self._check_wiki_title(category.list_page or category.hub)
+            split = list_page != hub
+            if hub != main:
+                if split:
+                    text = self._build_category_hub(profile, category)
+                elif inline:
+                    text = self._empty_inline_model_text(profile, category)
+                else:
+                    text = self._build_category_page(profile, category, "")
+                specs.append(
+                    {
+                        "title": hub,
+                        "parent": None if main == hub else main,
+                        "text": text,
+                        "start": False,
+                    }
+                )
+            if split and list_page != main:
+                text = (
+                    self._empty_inline_model_text(profile, category)
+                    if inline
+                    else self._build_category_page(profile, category, "")
+                )
+                parent = hub if hub != list_page else main
+                specs.append(
+                    {
+                        "title": list_page,
+                        "parent": None if parent == list_page else parent,
+                        "text": text,
+                        "start": False,
+                    }
+                )
+        return specs
+
+    def _check_wiki_title(self, title: str) -> str:
+        value = (title or "").strip()
+        if not value:
+            raise RedmineError("Wiki 结构页面名称不能为空。")
+        if len(value) > 255 or not _WIKI_TITLE_RE.fullmatch(value):
+            raise RedmineError(
+                f"Wiki 页面名称“{value}”无效。页面名不能包含空格、逗号、句点、斜杠、问号、分号或竖线。"
+            )
+        return value
+
+    def _empty_main_text(self, profile: WikiProfile) -> str:
+        files = f"[项目文件](/projects/{self.project_id}/files)"
+        if profile.mode == "multi_list":
+            generated = self._build_main_generated(profile, [])
+            return (
+                "# Release Notes\n\n"
+                f"固件文件存放在 {files}，Wiki 记录各型号的版本。\n\n"
+                "--------------\n\n"
+                "{{>toc}}\n\n"
+                f"{SYNC_BEGIN}\n{generated}\n{SYNC_END}\n"
+            )
+        return (
+            "# Release Notes\n\n"
+            f"固件文件存放在 {files}，Wiki 记录版本变更。\n\n"
+            "{{>toc}}\n"
+        )
+
+    def _empty_inline_model_text(self, profile: WikiProfile, category: CategoryProfile) -> str:
+        heading = category.title or category.key
+        return (
+            f"# {heading}\n\n"
+            f"[[{profile.main_page}|← 返回 Release Notes]]\n\n"
+            "--------------\n\n"
+            "{{>toc}}\n\n"
+            "固件版本发布记录。\n"
+        )
 
     def discover_profile(self) -> WikiProfile:
         """从 Release_Tool_Config 读取索引结构；不再自动猜测。"""
