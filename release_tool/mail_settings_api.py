@@ -6,7 +6,7 @@ import hmac
 import time
 from typing import Any, Dict
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request, Response
 
 from .audit_log import record_audit
 from .config_store import (
@@ -77,13 +77,21 @@ def register_mail_settings_routes(app: FastAPI) -> None:
     def api_reveal_mail_passwords(
         payload: MailPasswordRevealRequest,
         request: Request,
+        response: Response = None,
         session: Dict[str, Any] = Depends(_current_session),
     ) -> Dict[str, str]:
         credential = payload.credential
         if not credential:
             raise _json_error("请输入当前 Redmine 密码或 API Key")
+        actor = str(session.get("user_login") or session.get("username") or "")
         now = time.time()
         if float(session.get("mail_reveal_locked_until") or 0) > now:
+            record_audit(
+                actor=actor,
+                action="mail_passwords_revealed",
+                target_type="mail_settings",
+                details={"status": "locked"},
+            )
             raise _json_error("身份验证失败次数过多，请稍后再试", 429)
         auth_mode = session.get("auth_mode", "password")
         expected_credential = session.get("api_key", "") if auth_mode == "api_key" else session.get("password", "")
@@ -92,6 +100,12 @@ def register_mail_settings_routes(app: FastAPI) -> None:
             session["mail_reveal_failures"] = failures
             if failures >= 3:
                 session["mail_reveal_locked_until"] = now + 300
+                record_audit(
+                    actor=actor,
+                    action="mail_passwords_revealed",
+                    target_type="mail_settings",
+                    details={"status": "locked", "failures": failures},
+                )
             session_sid = getattr(request.state, "session_sid", "")
             if session_sid:
                 SESSION_STORE.set(session_sid, session)
@@ -113,6 +127,15 @@ def register_mail_settings_routes(app: FastAPI) -> None:
         if session_sid:
             SESSION_STORE.set(session_sid, session)
         user_key = session.get("user_key", "")
+        if response is not None:
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Pragma"] = "no-cache"
+        record_audit(
+            actor=actor,
+            action="mail_passwords_revealed",
+            target_type="mail_settings",
+            details={"status": "success", "auth_mode": auth_mode},
+        )
         return {
             "internal_password": get_user_internal_email_settings(user_key).get("smtp_password", ""),
             "external_password": get_user_external_email_account_settings(user_key).get("smtp_password", ""),
@@ -150,12 +173,13 @@ def register_mail_settings_routes(app: FastAPI) -> None:
             use_tls=payload.external_server.use_tls,
         )
 
-        internal_people = clean_people([item.dict() for item in payload.internal_contacts.contacts_people])
+        internal_people = clean_people([item.model_dump() for item in payload.internal_contacts.contacts_people])
         contacts_to = [item["email"] for item in internal_people] or payload.internal_contacts.contacts_to or payload.internal_contacts.contacts
         contacts_cc = payload.internal_contacts.contacts_cc
         store_internal_contact_people(internal_people or clean_people(None, contacts_to))
         store_internal_contact_settings(contacts_to=contacts_to, contacts_cc=contacts_cc)
-        removed = sorted(previous_emails.difference(str(email).strip().lower() for email in contacts_to if str(email).strip()))
+        kept = {str(email).strip().lower() for email in [*contacts_to, *contacts_cc] if str(email).strip()}
+        removed = sorted(previous_emails.difference(kept))
         remove_contact_emails(removed)
         record_audit(
             actor=session.get("user_login", ""),
@@ -177,7 +201,15 @@ def register_mail_settings_routes(app: FastAPI) -> None:
     ) -> Dict[str, bool]:
         user_key = session.get("user_key", "")
         old = get_user_internal_email_settings(user_key)
-        smtp_password = payload.smtp_password or old.get("smtp_password", "")
+        same_user = payload.smtp_user.strip().lower() == str(old.get("smtp_user") or "").strip().lower()
+        if payload.clear_password:
+            smtp_password = ""
+        elif payload.smtp_password:
+            smtp_password = payload.smtp_password
+        elif same_user:
+            smtp_password = old.get("smtp_password", "")
+        else:
+            smtp_password = ""
         store_user_internal_email_settings(
             user_key,
             smtp_user=payload.smtp_user,
@@ -185,7 +217,7 @@ def register_mail_settings_routes(app: FastAPI) -> None:
             smtp_from=payload.smtp_from,
             contacts_to=payload.contacts_to,
             contacts_cc=payload.contacts_cc,
-            contact_templates=[item.dict() for item in payload.contact_templates],
+            contact_templates=[item.model_dump() for item in payload.contact_templates],
         )
         record_audit(
             actor=session.get("user_login", ""),
@@ -209,7 +241,15 @@ def register_mail_settings_routes(app: FastAPI) -> None:
     ) -> Dict[str, bool]:
         user_key = session.get("user_key", "")
         old = get_user_external_email_account_settings(user_key)
-        smtp_password = payload.smtp_password or old.get("smtp_password", "")
+        same_user = payload.smtp_user.strip().lower() == str(old.get("smtp_user") or "").strip().lower()
+        if payload.clear_password:
+            smtp_password = ""
+        elif payload.smtp_password:
+            smtp_password = payload.smtp_password
+        elif same_user:
+            smtp_password = old.get("smtp_password", "")
+        else:
+            smtp_password = ""
         store_user_external_email_account_settings(
             user_key,
             smtp_user=payload.smtp_user,
@@ -217,9 +257,9 @@ def register_mail_settings_routes(app: FastAPI) -> None:
             smtp_from=payload.smtp_from,
             contacts_to=payload.contacts_to,
             contacts_cc=payload.contacts_cc,
-            contacts_to_people=[item.dict() for item in payload.contacts_to_people],
-            contacts_cc_people=[item.dict() for item in payload.contacts_cc_people],
-            contact_templates=[item.dict() for item in payload.contact_templates],
+            contacts_to_people=[item.model_dump() for item in payload.contacts_to_people],
+            contacts_cc_people=[item.model_dump() for item in payload.contacts_cc_people],
+            contact_templates=[item.model_dump() for item in payload.contact_templates],
         )
         record_audit(
             actor=session.get("user_login", ""),

@@ -254,3 +254,41 @@ export interface LegacyMigrationJob {
   created_at: string
   updated_at: string
 }
+
+export interface SystemUpdateBackup {
+  backup_id: string
+  version: string
+  created_at: string
+}
+
+export interface SystemUpdateStatus {
+  current_version: string
+  web_update_enabled: boolean
+  max_update_mb: number
+  backups: SystemUpdateBackup[]
+}
+
+export interface SystemUpdateStageResult {
+  token: string
+  filename: string
+  sha256: string
+  size_bytes: number
+  current_version: string
+  target_version: string
+  has_frontend_dist: boolean
+  requirements_changed: boolean
+  file_count: number
+  changed_files_sample: string[]
+  warnings: string[]
+}
+
+export interface SystemUpdateApplyResult {
+  ok: boolean
+  previous_version: string
+  target_version: string
+  backup_id: string
+  applied_count: number
+  requirements_installed?: boolean
+  restarting: boolean
+  logs: string[]
+}

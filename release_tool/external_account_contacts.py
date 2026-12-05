@@ -38,7 +38,7 @@ def _empty_contact_settings() -> dict[str, Any]:
 def _clean_people(items: list[dict[str, Any]] | None, fallback_emails: list[str] | None = None) -> list[dict[str, str]]:
     result: list[dict[str, str]] = []
     seen: set[str] = set()
-    source = items if items is not None else [{"email": email, "name": ""} for email in fallback_emails or []]
+    source = items if items else [{"email": email, "name": ""} for email in fallback_emails or []]
     for item in source or []:
         email = str((item or {}).get("email") or "").strip()
         if not email or "@" not in email:

@@ -125,6 +125,8 @@ const progressLogEl = ref<HTMLDivElement | null>(null)
 const currentJobId = ref('')
 const currentJobStatus = ref<'idle' | 'running' | 'succeeded' | 'failed'>('idle')
 let pollTimer: number | undefined
+let pollFailures = 0
+const MAX_POLL_FAILURES = 3
 const executeDisabled = computed(() => !previewData.value || (previewData.value.attachment_ref_count > 0 && !previewData.value.can_read_project_files))
 const jobStatusText = computed(() => {
   if (currentJobStatus.value === 'running') return '执行中'
@@ -140,6 +142,8 @@ watch(
   },
   { immediate: true }
 )
+
+watch(entryPagesText, clearPreview)
 
 watch(
   () => [progressLogs.value.length, progressVisible.value],
@@ -188,9 +192,11 @@ function applyJob(job: LegacyMigrationJob) {
   currentJobId.value = job.job_id
   currentJobStatus.value = job.status
   progressLogs.value = job.logs || []
-  if (job.status === 'succeeded' && job.result.preview) {
-    previewData.value = job.result.preview
-    message.value = job.result.message || '旧项目升级完成'
+  if (job.status === 'succeeded') {
+    if (job.result?.preview) {
+      previewData.value = job.result.preview
+    }
+    message.value = job.result?.message || '旧项目升级完成'
     ok.value = true
     executing.value = false
     stopPolling()
@@ -208,11 +214,21 @@ async function pollJob() {
   if (!currentJobId.value || !executing.value) return
   try {
     const job = await getLegacyMigrationJob(currentJobId.value)
+    pollFailures = 0
     applyJob(job)
     if (job.status === 'running') {
       pollTimer = window.setTimeout(pollJob, 1000)
     }
   } catch (error) {
+    pollFailures += 1
+    if (pollFailures < MAX_POLL_FAILURES) {
+      progressLogs.value = [
+        ...progressLogs.value,
+        `查询进度暂时失败（第 ${pollFailures}/${MAX_POLL_FAILURES} 次），稍后重试：${errorMessage(error)}`,
+      ]
+      pollTimer = window.setTimeout(pollJob, 2000)
+      return
+    }
     progressLogs.value = [...progressLogs.value, `查询进度失败：${errorMessage(error)}`]
     executing.value = false
     currentJobStatus.value = 'failed'
@@ -255,6 +271,7 @@ async function execute() {
   progressLogs.value = []
   currentJobId.value = ''
   currentJobStatus.value = 'running'
+  pollFailures = 0
   stopPolling()
   try {
     const job = await startLegacyMigrationJob(migrationPayload())

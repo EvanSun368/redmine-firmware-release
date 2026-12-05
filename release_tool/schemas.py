@@ -24,7 +24,7 @@ class LoginResponse(BaseModel):
 
 class SmtpServerConfig(BaseModel):
     smtp_host: str = ""
-    smtp_port: int = 25
+    smtp_port: int = Field(default=25, ge=1, le=65535)
     smtp_from: str = ""
     use_tls: bool = False
 
@@ -56,6 +56,7 @@ class AdminMailSettingsRequest(BaseModel):
 class UserExternalMailRequest(BaseModel):
     smtp_user: str = ""
     smtp_password: str = ""
+    clear_password: bool = False
     smtp_from: str = ""
     contacts_to: List[str] = Field(default_factory=list)
     contacts_cc: List[str] = Field(default_factory=list)
@@ -67,6 +68,7 @@ class UserExternalMailRequest(BaseModel):
 class UserInternalMailRequest(BaseModel):
     smtp_user: str = ""
     smtp_password: str = ""
+    clear_password: bool = False
     smtp_from: str = ""
     contacts_to: List[str] = Field(default_factory=list)
     contacts_cc: List[str] = Field(default_factory=list)

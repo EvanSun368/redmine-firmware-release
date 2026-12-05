@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -10,11 +11,27 @@ import uuid
 from contextlib import contextmanager
 from typing import Iterator
 
-from .config_store import db
+from .config_store import db, db_path
+
+_LOGGER = logging.getLogger(__name__)
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_LOCK_DBS: set[str] = set()
+_HEARTBEAT_MAX_TRANSIENT_ERRORS = 3
 
 
 class PublishLockTimeout(RuntimeError):
     pass
+
+
+class PublishLockLease(str):
+    """String-compatible lock owner handle carrying the lease_lost event."""
+
+    lease_lost: threading.Event
+
+    def __new__(cls, owner: str, lease_lost: threading.Event) -> "PublishLockLease":
+        obj = super().__new__(cls, owner)
+        obj.lease_lost = lease_lost
+        return obj
 
 
 def _env_float(name: str, default: float) -> float:
@@ -37,17 +54,24 @@ def _owner_id() -> str:
 
 
 def _ensure_table(conn) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS publish_locks (
-            lock_key TEXT PRIMARY KEY,
-            owner TEXT NOT NULL,
-            acquired_at REAL NOT NULL,
-            expires_at REAL NOT NULL
+    current_db = str(db_path())
+    if current_db in _INITIALIZED_LOCK_DBS:
+        return
+    with _INIT_LOCK:
+        if current_db in _INITIALIZED_LOCK_DBS:
+            return
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS publish_locks (
+                lock_key TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                acquired_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            )
+            """
         )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_publish_locks_expires ON publish_locks(expires_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_publish_locks_expires ON publish_locks(expires_at)")
+        _INITIALIZED_LOCK_DBS.add(current_db)
 
 
 def _try_acquire(lock_key: str, owner: str, ttl_seconds: float) -> bool:
@@ -93,7 +117,7 @@ def acquire_publish_lock(
     wait_seconds: float | None = None,
     ttl_seconds: float | None = None,
     poll_seconds: float = 0.2,
-) -> Iterator[str]:
+) -> Iterator[PublishLockLease]:
     normalized_key = (lock_key or "").strip().lower()
     if not normalized_key:
         raise PublishLockTimeout("发布锁 key 不能为空")
@@ -114,22 +138,36 @@ def acquire_publish_lock(
 
     def heartbeat() -> None:
         interval = max(0.1, min(ttl / 3, 30.0))
+        consecutive_errors = 0
         while not stop_heartbeat.wait(interval):
             try:
                 if not renew_publish_lock(normalized_key, actual_owner, ttl):
                     lease_lost.set()
                     return
-            except Exception:
-                lease_lost.set()
-                return
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                _LOGGER.warning(
+                    "Publish lock heartbeat renew failed (%d/%d) for %s: %s",
+                    consecutive_errors,
+                    _HEARTBEAT_MAX_TRANSIENT_ERRORS,
+                    normalized_key,
+                    exc,
+                )
+                if consecutive_errors >= _HEARTBEAT_MAX_TRANSIENT_ERRORS:
+                    lease_lost.set()
+                    return
 
     heartbeat_thread = threading.Thread(target=heartbeat, name="release-lock-heartbeat", daemon=True)
     heartbeat_thread.start()
     try:
-        yield actual_owner
+        yield PublishLockLease(actual_owner, lease_lost)
         if lease_lost.is_set():
             raise PublishLockTimeout("发布锁租约已丢失，请检查本次发布结果后重试")
     finally:
         stop_heartbeat.set()
         heartbeat_thread.join(timeout=2)
-        release_publish_lock(normalized_key, actual_owner)
+        try:
+            release_publish_lock(normalized_key, actual_owner)
+        except Exception as exc:
+            _LOGGER.warning("Failed to release publish lock %s: %s", normalized_key, exc)

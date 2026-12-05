@@ -9,6 +9,7 @@ from typing import Any, Dict
 from fastapi import Depends, FastAPI
 
 from .access_control import require_project_access
+from .audit_log import record_audit
 from .config_store import (
     MAIL_SCOPE_EXTERNAL,
     MAIL_SCOPE_INTERNAL,
@@ -21,6 +22,7 @@ from .dependencies import _current_client, _current_session, _json_error, _requi
 from .index_sync import IndexSync
 from .redmine_api import RedmineClient, RedmineError
 from .release_helpers import invalidate_release_rows
+from .release_lock import PublishLockTimeout, acquire_publish_lock
 
 
 def register_health_routes(app: FastAPI) -> None:
@@ -107,16 +109,27 @@ def register_health_routes(app: FastAPI) -> None:
         client: RedmineClient = Depends(_current_client),
     ) -> Dict[str, Any]:
         require_project_access(session, project_id)
+        lock_key = f"project:{project_id}".lower()
         try:
-            sync = IndexSync(client, project_id)
-            preview = sync.preview_refresh_all()
-            updated_count = sync.refresh_all()
+            with acquire_publish_lock(lock_key):
+                sync = IndexSync(client, project_id)
+                preview = sync.preview_refresh_all()
+                updated_count = sync.refresh_all()
             invalidate_release_rows(project_id)
+            record_audit(
+                actor=str(session.get("user_login") or ""),
+                action="rebuild_release_index",
+                target_type="project",
+                target_id=project_id,
+                details={"updated_release_count": updated_count},
+            )
             return {
                 "ok": True,
                 "updated_release_count": updated_count,
                 "preview": preview,
                 "message": f"已重建 Release 索引，处理 Release {updated_count} 个。",
             }
+        except PublishLockTimeout as exc:
+            raise _json_error(str(exc), status_code=409) from exc
         except RedmineError as exc:
             raise _json_error(str(exc)) from exc

@@ -67,14 +67,14 @@ class ReleasePlanner:
                 block = extract_inline_release_block((page or {}).get("text", ""), block_id)
                 old_display_version = self._inline_display_version(block_id, block)
                 old_files = parse_release_files(block) if block else []
-                target_page = inline_ref(container_page, block_id)
-                display_target = f"{container_page} / {form.version_name}"
                 new_block_id = publisher._next_block_id(block_id, old_display_version, form.version_name, True)
                 if block_id == (old_display_version or block_id) and block_id != form.version_name.strip():
                     warnings.append(f"本次会把页面中的旧版本记录 {block_id} 重命名为 {form.version_name.strip()}。")
                 elif block_id != form.version_name.strip():
                     warnings.append(f"本次会保留唯一块标识 {block_id}，页面显示版本更新为 {form.version_name.strip()}。")
                 block_id = new_block_id
+                target_page = inline_ref(container_page, block_id)
+                display_target = f"{container_page} / {form.version_name}"
             else:
                 container_page = index_sync.inline_container_for_release(
                     profile,

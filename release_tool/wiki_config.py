@@ -11,6 +11,14 @@ CONFIG_END = "<!-- RELEASE_CONFIG_END -->"
 RELEASE_DETAIL_MODE_INLINE = "inline"
 RELEASE_DETAIL_MODE_PAGE = "page"
 SUPPORTED_TEXT_FORMATS = {"common_mark", "markdown"}
+INVALID_WIKI_TITLE_RE = re.compile(r'[\s/\\?#%:*"<>|;]')
+
+
+def is_valid_wiki_title(title: str) -> bool:
+    value = (title or "").strip()
+    if not value or value != (title or ""):
+        return False
+    return not bool(INVALID_WIKI_TITLE_RE.search(value))
 
 
 @dataclass
@@ -38,18 +46,32 @@ class ReleaseWikiConfig:
             return False
         if self.text_format not in SUPPORTED_TEXT_FORMATS:
             return False
-        if not self.main_page:
+        if not is_valid_wiki_title(self.main_page):
             return False
-        if self.mode == "multi_list" and not self.categories:
-            return False
+        if self.mode == "multi_list":
+            if not self.categories:
+                return False
+            seen_keys: set[str] = set()
+            seen_hubs: set[str] = set()
+            for cat in self.categories:
+                key_lower = cat.key.lower()
+                if key_lower in seen_keys:
+                    return False
+                seen_keys.add(key_lower)
+                if cat.hub_page:
+                    if not is_valid_wiki_title(cat.hub_page):
+                        return False
+                    hub_lower = cat.hub_page.lower()
+                    if hub_lower in seen_hubs:
+                        return False
+                    seen_hubs.add(hub_lower)
+                if cat.list_page and not is_valid_wiki_title(cat.list_page):
+                    return False
         return True
 
 
-def parse_release_wiki_config(text: str) -> ReleaseWikiConfig | None:
-    """从 Release_Tool_Config 页面解析工具配置。
-
-    这里故意不依赖 PyYAML，避免额外安装依赖；只解析模板中用到的简单 YAML 子集。
-    """
+def parse_release_wiki_config_raw(text: str) -> ReleaseWikiConfig | None:
+    """解析 Release_Tool_Config 页面原始配置（不做有效性过滤）。"""
     block = _extract_config_block(text)
     if not block:
         return None
@@ -102,7 +124,16 @@ def parse_release_wiki_config(text: str) -> ReleaseWikiConfig | None:
                 config.text_format = (value or "common_mark").lower()
 
     config.categories = [c for c in config.categories if c.key]
-    return config if config.is_valid else None
+    return config
+
+
+def parse_release_wiki_config(text: str) -> ReleaseWikiConfig | None:
+    """从 Release_Tool_Config 页面解析工具配置。
+
+    这里故意不依赖 PyYAML，避免额外安装依赖；只解析模板中用到的简单 YAML 子集。
+    """
+    config = parse_release_wiki_config_raw(text)
+    return config if config and config.is_valid else None
 
 
 def _extract_config_block(text: str) -> str:
@@ -129,8 +160,26 @@ def _strip_fence(text: str) -> str:
 def _strip_comment(line: str) -> str:
     if "#" not in line:
         return line
-    # 只处理行首注释，避免中文说明里的 # 被误删。
-    return "" if line.lstrip().startswith("#") else line
+    if line.lstrip().startswith("#"):
+        return ""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line
 
 
 def _split_key_value(line: str) -> tuple[str, str]:
@@ -142,10 +191,10 @@ def _split_key_value(line: str) -> tuple[str, str]:
 
 def _unquote(value: str) -> str:
     value = value.strip()
-    if (value.startswith("'") and value.endswith("'")) or (
-        value.startswith('"') and value.endswith('"')
-    ):
-        return value[1:-1]
+    if len(value) >= 2 and value.startswith("'") and value.endswith("'"):
+        return value[1:-1].replace("''", "'")
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
     return value
 
 

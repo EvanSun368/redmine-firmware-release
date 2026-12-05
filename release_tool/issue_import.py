@@ -7,6 +7,7 @@ from typing import Any
 
 from .issue_sheet import IssueSheetError, ParsedIssue, ParsedWorkbook, parse_issue_workbook
 from .redmine_api import RedmineClient, RedmineError
+from .release_lock import PublishLockTimeout, acquire_publish_lock
 
 
 class IssueImportError(IssueSheetError):
@@ -27,14 +28,26 @@ def preview_issue_sheet(
     parsed = parse_issue_workbook(filename, content, year=year)
     context = project_import_context(client, project_id)
     suggested = _match_version(context["versions"], parsed.suggested_version)
-    rows = [_issue_row(item, context["existing"]) for item in parsed.issues]
+    rows: list[dict[str, Any]] = []
+    seen_in_sheet: set[str] = set()
+    sheet_dup_warnings: list[str] = []
+    warned_subjects: set[str] = set()
+    for item in parsed.issues:
+        key = _subject_key(item.subject)
+        in_sheet_dup = bool(key and key not in context["existing"] and key in seen_in_sheet)
+        if key:
+            seen_in_sheet.add(key)
+        if in_sheet_dup and key not in warned_subjects:
+            warned_subjects.add(key)
+            sheet_dup_warnings.append(f"表中存在重复故障概述，导入时将只保留第一条：{item.subject}")
+        rows.append(_issue_row(item, context["existing"], duplicate_in_sheet=in_sheet_dup))
     duplicate_count = sum(1 for row in rows if row["duplicate"])
     return {
         "ok": True,
         "filename": parsed.filename,
         "context": _public_context(parsed),
         "suggested_version": suggested,
-        "warnings": [*parsed.warnings, *context["warnings"]],
+        "warnings": [*parsed.warnings, *sheet_dup_warnings, *context["warnings"]],
         "skipped_sheets": parsed.skipped_sheets,
         "used_sheets": parsed.used_sheets,
         "issues": rows,
@@ -61,62 +74,67 @@ def commit_issue_sheet(
         raise IssueImportError("请选择指派人")
     if not version_id:
         raise IssueImportError("请选择目标版本")
-    selected = [key for key in row_keys if key]
+    selected = list(dict.fromkeys(key for key in row_keys if key))
     if not selected:
         raise IssueImportError("请至少选择一条问题")
     parsed = parse_issue_workbook(filename, content, year=year)
-    context = project_import_context(client, project_id)
-    version = next((item for item in context["versions"] if item["id"] == version_id), None)
-    if version is None:
-        raise IssueImportError("目标版本不在该项目中")
-    assignee = next((item for item in context["assignees"] if item["id"] == assigned_to_id), None)
-    if assignee is None:
-        raise IssueImportError("指派用户不是该项目成员，无法指派")
-    by_key = {item.row_key: item for item in parsed.issues}
-    missing = [key for key in selected if key not in by_key]
-    if missing:
-        raise IssueImportError("选择的问题与表格不一致，请重新解析后再导入")
-    chosen = [by_key[key] for key in selected]
-    _require_mappings(chosen, context)
-    created: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    failed: dict[str, Any] | None = None
-    for issue in chosen:
-        key = _subject_key(issue.subject)
-        existing = context["existing"].get(key)
-        if existing:
-            skipped.append(
-                {
-                    "row_key": issue.row_key,
+    lock_key = f"project:{project_id}:issue_import".lower()
+    try:
+        with acquire_publish_lock(lock_key):
+            context = project_import_context(client, project_id)
+            version = next((item for item in context["versions"] if item["id"] == version_id), None)
+            if version is None:
+                raise IssueImportError("目标版本不在该项目中")
+            assignee = next((item for item in context["assignees"] if item["id"] == assigned_to_id), None)
+            if assignee is None:
+                raise IssueImportError("指派用户不是该项目成员，无法指派")
+            by_key = {item.row_key: item for item in parsed.issues}
+            missing = [key for key in selected if key not in by_key]
+            if missing:
+                raise IssueImportError("选择的问题与表格不一致，请重新解析后再导入")
+            chosen = [by_key[key] for key in selected]
+            _require_mappings(chosen, context)
+            created: list[dict[str, Any]] = []
+            skipped: list[dict[str, Any]] = []
+            failed: dict[str, Any] | None = None
+            for issue in chosen:
+                key = _subject_key(issue.subject)
+                existing = context["existing"].get(key)
+                if existing:
+                    skipped.append(
+                        {
+                            "row_key": issue.row_key,
+                            "subject": issue.subject,
+                            "reason": f"已存在 #{existing['id']}",
+                        }
+                    )
+                    continue
+                fields: dict[str, Any] = {
+                    "tracker_id": context["tracker_ids"][issue.tracker_name],
                     "subject": issue.subject,
-                    "reason": f"已存在 #{existing['id']}",
+                    "description": issue.description,
+                    "priority_id": context["priority_ids"][issue.priority_name],
+                    "assigned_to_id": assigned_to_id,
+                    "fixed_version_id": version_id,
                 }
-            )
-            continue
-        fields: dict[str, Any] = {
-            "tracker_id": context["tracker_ids"][issue.tracker_name],
-            "subject": issue.subject,
-            "description": issue.description,
-            "priority_id": context["priority_ids"][issue.priority_name],
-            "assigned_to_id": assigned_to_id,
-            "fixed_version_id": version_id,
-        }
-        if issue.found_on:
-            fields["start_date"] = issue.found_on
-        try:
-            created_issue = client.create_issue(project_id, fields)
-        except RedmineError as exc:
-            failed = {"row_key": issue.row_key, "subject": issue.subject, "error": str(exc)}
-            break
-        issue_id = int(created_issue.get("id") or 0)
-        created.append(
-            {
-                "id": issue_id,
-                "subject": issue.subject,
-                "url": f"{client.base_url}/issues/{issue_id}",
-            }
-        )
-        context["existing"][key] = {"id": issue_id, "version": version["name"]}
+                if issue.found_on:
+                    fields["start_date"] = issue.found_on
+                try:
+                    created_issue = client.create_issue(project_id, fields)
+                except RedmineError as exc:
+                    failed = {"row_key": issue.row_key, "subject": issue.subject, "error": str(exc)}
+                    break
+                issue_id = int(created_issue.get("id") or 0)
+                created.append(
+                    {
+                        "id": issue_id,
+                        "subject": issue.subject,
+                        "url": f"{client.base_url}/issues/{issue_id}",
+                    }
+                )
+                context["existing"][key] = {"id": issue_id, "version": version["name"]}
+    except PublishLockTimeout as exc:
+        raise IssueImportError("当前项目正在导入问题，请稍后再试") from exc
     return {
         "ok": failed is None,
         "created": created,
@@ -127,17 +145,8 @@ def commit_issue_sheet(
     }
 
 
-def project_import_options(client: RedmineClient, project_id: str) -> dict[str, Any]:
-    context = project_import_context(client, project_id)
-    return {
-        "versions": context["versions"],
-        "assignees": context["assignees"],
-        "warnings": context["warnings"],
-    }
-
-
-def project_import_context(client: RedmineClient, project_id: str) -> dict[str, Any]:
-    versions = [
+def _project_versions(client: RedmineClient, project_id: str) -> list[dict[str, Any]]:
+    return [
         {
             "id": int(item.get("id") or 0),
             "name": str(item.get("name") or ""),
@@ -146,8 +155,24 @@ def project_import_context(client: RedmineClient, project_id: str) -> dict[str, 
         for item in client.list_versions(project_id)
         if item.get("id")
     ]
+
+
+def _project_assignees(client: RedmineClient, project_id: str) -> list[dict[str, Any]]:
     directory = _user_directory(client)
-    assignees = _assignees(client.list_memberships(project_id), directory)
+    return _assignees(client.list_memberships(project_id), directory)
+
+
+def project_import_options(client: RedmineClient, project_id: str) -> dict[str, Any]:
+    return {
+        "versions": _project_versions(client, project_id),
+        "assignees": _project_assignees(client, project_id),
+        "warnings": [],
+    }
+
+
+def project_import_context(client: RedmineClient, project_id: str) -> dict[str, Any]:
+    versions = _project_versions(client, project_id)
+    assignees = _project_assignees(client, project_id)
     priority_ids = {
         str(item.get("name") or ""): int(item["id"])
         for item in client.list_issue_priorities()
@@ -184,7 +209,12 @@ def project_import_context(client: RedmineClient, project_id: str) -> dict[str, 
     }
 
 
-def _issue_row(issue: ParsedIssue, existing: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _issue_row(
+    issue: ParsedIssue,
+    existing: dict[str, dict[str, Any]],
+    *,
+    duplicate_in_sheet: bool = False,
+) -> dict[str, Any]:
     match = existing.get(_subject_key(issue.subject))
     return {
         "row_key": issue.row_key,
@@ -199,7 +229,8 @@ def _issue_row(issue: ParsedIssue, existing: dict[str, dict[str, Any]]) -> dict[
         "tracker_name": issue.tracker_name,
         "subject": issue.subject,
         "description": issue.description,
-        "duplicate": bool(match),
+        "duplicate": bool(match) or duplicate_in_sheet,
+        "duplicate_in_sheet": duplicate_in_sheet,
         "existing_id": match["id"] if match else None,
         "existing_version": match["version"] if match else "",
     }

@@ -8,8 +8,7 @@ from typing import Any, Dict, List
 from fastapi import Depends, FastAPI
 
 from .config_store import MAIL_SCOPE_EXTERNAL, MAIL_SCOPE_INTERNAL
-from .dependencies import _current_client, _current_session
-from .redmine_api import RedmineClient
+from .dependencies import _current_session
 from .release_page import PRODUCT_LINES
 from .version import APP_VERSION
 
@@ -33,6 +32,5 @@ def register_project_routes(app: FastAPI) -> None:
     @app.get("/api/projects")
     def api_projects(
         session: Dict[str, Any] = Depends(_current_session),
-        client: RedmineClient = Depends(_current_client),
     ) -> List[Dict[str, Any]]:
         return session.get("projects", [])

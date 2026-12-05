@@ -4,16 +4,16 @@
       <template #header>导入测试问题表</template>
       <p class="issue-import-hint">上传含「序号」和「故障概述」的 .xls / .xlsx。先解析预览，确认版本和指派人后再写入 Redmine。只有管理员可以使用。</p>
       <div class="toolbar">
-        <el-select v-model="projectId" filterable placeholder="选择项目" style="width: 280px">
+        <el-select v-model="projectId" :disabled="busy" filterable placeholder="选择项目" style="width: 280px">
           <el-option v-for="project in projects" :key="project.identifier" :label="`${project.name} (${project.identifier})`" :value="project.identifier" />
         </el-select>
-        <el-select v-model="versionId" filterable placeholder="目标版本" style="width: 220px">
+        <el-select v-model="versionId" :disabled="busy" filterable placeholder="目标版本" style="width: 220px">
           <el-option v-for="version in versions" :key="version.id" :label="versionLabel(version)" :value="version.id" />
         </el-select>
-        <el-select v-model="assigneeId" filterable placeholder="指派给" style="width: 260px">
+        <el-select v-model="assigneeId" :disabled="busy" filterable placeholder="指派给" style="width: 260px">
           <el-option v-for="assignee in assignees" :key="assignee.id" :label="assignee.name" :value="assignee.id" />
         </el-select>
-        <el-input-number v-model="year" :min="2000" :max="2100" controls-position="right" />
+        <el-input-number v-model="year" :disabled="busy" :min="2000" :max="2100" controls-position="right" />
         <span class="issue-import-year">月日日期使用该年份</span>
       </div>
       <el-upload class="full-row" drag :auto-upload="false" :show-file-list="false" accept=".xls,.xlsx" :disabled="busy" :on-change="onFile">
@@ -67,13 +67,20 @@
       </el-table>
     </el-card>
 
-    <el-dialog v-model="confirmVisible" title="确认导入问题" width="640px">
+    <el-dialog
+      v-model="confirmVisible"
+      title="确认导入问题"
+      width="640px"
+      :close-on-click-modal="!committing"
+      :close-on-press-escape="!committing"
+      :show-close="!committing"
+    >
       <p>将向项目 {{ projectId }} 创建 {{ selectedKeys.length }} 条问题。</p>
       <p>版本：{{ selectedVersionName }}</p>
       <p>指派给：{{ selectedAssigneeName }}</p>
       <p v-if="previewData?.counts.duplicate">另有 {{ previewData.counts.duplicate }} 条相同标题已存在，不会重复创建。</p>
       <template #footer>
-        <el-button @click="confirmVisible = false">取消</el-button>
+        <el-button :disabled="committing" @click="confirmVisible = false">取消</el-button>
         <el-button type="primary" :loading="committing" @click="commit">确认执行</el-button>
       </template>
     </el-dialog>
@@ -103,6 +110,7 @@ const warnings = ref<string[]>([])
 const result = ref<IssueImportResult | null>(null)
 const selectedKeys = ref<string[]>([])
 const tableRef = ref<TableInstance>()
+let optionsReqId = 0
 
 const busy = computed(() => previewing.value || committing.value)
 const canConfirm = computed(() => Boolean(previewData.value && file.value && projectId.value && versionId.value && assigneeId.value && selectedKeys.value.length && !busy.value))
@@ -137,6 +145,11 @@ watch(projectId, () => {
   void loadOptions()
 }, { immediate: true })
 
+watch(year, () => {
+  previewData.value = null
+  selectedKeys.value = []
+})
+
 function versionLabel(version: IssueImportVersion): string {
   return version.status && version.status !== 'open' ? `${version.name}（${version.status}）` : version.name
 }
@@ -159,17 +172,20 @@ function onSelection(rows: IssueImportRow[]) {
 }
 
 async function loadOptions() {
+  const reqId = ++optionsReqId
   versions.value = []
   assignees.value = []
   if (!projectId.value) return
   try {
     const data = await getIssueImportOptions(projectId.value)
+    if (reqId !== optionsReqId) return
     versions.value = data.versions
     assignees.value = data.assignees
     warnings.value = data.warnings || []
     if (versionId.value && !versions.value.some((item) => item.id === versionId.value)) versionId.value = undefined
     if (assigneeId.value && !assignees.value.some((item) => item.id === assigneeId.value)) assigneeId.value = undefined
   } catch (error) {
+    if (reqId !== optionsReqId) return
     ElMessage.error(errorMessage(error))
   }
 }

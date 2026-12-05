@@ -43,7 +43,7 @@
         <el-input v-model="form.changelog" :disabled="busy || !selectedWikiTitle" class="full-row" type="textarea" :rows="6" placeholder="每行一条变更说明" />
         <el-input v-model="filesInfo" class="full-row" type="textarea" :rows="4" readonly placeholder="已有附件" />
         <el-checkbox v-model="replaceAttachments" :disabled="busy || !selectedWikiTitle" class="full-row">替换旧附件列表；不勾选则保留旧附件并追加新附件</el-checkbox>
-        <el-upload class="full-row" drag multiple :auto-upload="false" :disabled="busy || !selectedWikiTitle" :on-change="onFileChange" :on-remove="onFileRemove">
+        <el-upload ref="uploadRef" class="full-row" drag multiple :auto-upload="false" :disabled="busy || !selectedWikiTitle" :on-change="onFileChange" :on-remove="onFileRemove">
           <el-icon><UploadFilled /></el-icon>
           <div class="el-upload__text">拖入新增固件文件，或点击选择</div>
         </el-upload>
@@ -108,14 +108,14 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox, type UploadFile, type UploadFiles } from 'element-plus'
+import { ElMessage, ElMessageBox, type UploadFile, type UploadFiles, type UploadInstance } from 'element-plus'
 import { UploadFilled } from '@element-plus/icons-vue'
 import ExecutionLogDialog from '../components/ExecutionLogDialog.vue'
 import ResendNoticeDialog from '../components/ResendNoticeDialog.vue'
 import ReleaseFileList from '../components/ReleaseFileList.vue'
 import ReleasePreviewDialog from '../components/ReleasePreviewDialog.vue'
 import { errorLogs, errorMessage, getContacts, getMailHistory, getProjectReleaseCategories, getPublishHistory, getReleaseDetail, listReleases, previewRelease, publishRelease, recoverPublishHistory, sendReleaseNotice, type MailHistoryItem, type PublishHistoryItem, type ReleasePlan } from '../api/http'
-import type { ContactTemplateConfig, MetaInfo, Project, ReleaseFileLink, ReleaseSummary } from '../types'
+import type { ContactPersonConfig, ContactTemplateConfig, MetaInfo, Project, ReleaseFileLink, ReleaseSummary } from '../types'
 import { buildMailBody, buildMailSubject, friendlyReleaseError, hasReleaseDraft, mergeEmails, validateReleaseInput } from '../utils/releaseUi.js'
 
 const props = defineProps<{ projects: Project[]; meta: MetaInfo; mailVersion: number }>()
@@ -141,6 +141,10 @@ const logDialogVisible = ref(false)
 const previewDialogVisible = ref(false)
 const previewPlan = ref<(ReleasePlan & { summary?: string }) | null>(null)
 let previewResolver: ((value: boolean) => void) | null = null
+let detailReqId = 0
+let releasesReqId = 0
+let contactsReqId = 0
+let categoriesReqId = 0
 const canRetryNotice = ref(false)
 const resendVisible = ref(false)
 const resendTarget = reactive({ wikiTitle: '', versionName: '', releaseDate: '', commit: '', changelog: '', files: [] as ReleaseFileLink[] })
@@ -150,6 +154,7 @@ const noticeEnabled = ref(false)
 const mailScope = ref('internal')
 const contactsTo = ref<string[]>([])
 const contactsCc = ref<string[]>([])
+const contactPeople = ref<ContactPersonConfig[]>([])
 const contactTemplates = ref<ContactTemplateConfig[]>([])
 const selectedTemplateNames = ref<string[]>([])
 const mailTo = ref<string[]>([])
@@ -159,47 +164,484 @@ const manualMailCc = ref('')
 const mailSubject = ref('')
 const mailBody = ref('')
 const mailContentEdited = ref(false)
+const uploadRef = ref<UploadInstance>()
 const selectedFiles = ref<File[]>([])
 const baseline = ref('')
 const form = reactive({ version_name: '', release_date: props.meta.today || new Date().toISOString().slice(0, 10), commit: '', product_line: '', changelog: '' })
 const busy = computed(() => publishing.value || retryingNotice.value || recoveringHistoryId.value !== null)
-function snapshot(): string { return JSON.stringify({ title: selectedWikiTitle.value, version: form.version_name, date: form.release_date, commit: form.commit, productLine: form.product_line, changelog: form.changelog, replaceAttachments: replaceAttachments.value, noticeEnabled: noticeEnabled.value, mailSubject: mailSubject.value, mailBody: mailBody.value, manualMailTo: manualMailTo.value, manualMailCc: manualMailCc.value, files: selectedFiles.value.map((file) => `${file.name}:${file.size}`) }) }
-const isDirty = computed(() => Boolean(selectedWikiTitle.value && baseline.value && baseline.value !== snapshot()) || hasReleaseDraft({ files: selectedFiles.value, noticeEnabled: noticeEnabled.value && !baseline.value }))
+
+function snapshot(): string {
+  return JSON.stringify({
+    title: selectedWikiTitle.value,
+    version: form.version_name,
+    date: form.release_date,
+    commit: form.commit,
+    productLine: form.product_line,
+    changelog: form.changelog,
+    replaceAttachments: replaceAttachments.value,
+    noticeEnabled: noticeEnabled.value,
+    mailSubject: mailSubject.value,
+    mailBody: mailBody.value,
+    manualMailTo: manualMailTo.value,
+    manualMailCc: manualMailCc.value,
+    files: selectedFiles.value.map((file) => `${file.name}:${file.size}`),
+  })
+}
+
+const isDirty = computed(() =>
+  Boolean(selectedWikiTitle.value && baseline.value && baseline.value !== snapshot()) ||
+  hasReleaseDraft({ files: selectedFiles.value, noticeEnabled: noticeEnabled.value && !baseline.value })
+)
+
 watch(isDirty, (value) => emit('dirty-change', value), { immediate: true })
 watch(() => props.projects, (value) => { if (!projectId.value && value.length) projectId.value = value[0].identifier }, { immediate: true })
 watch(() => props.meta, (value) => { if (!form.release_date && value.today) form.release_date = value.today }, { immediate: true })
-watch(() => props.mailVersion, loadContacts)
-watch(() => [noticeEnabled.value, projectId.value, mailScope.value, form.version_name, form.release_date, form.commit, form.product_line, form.changelog, selectedFiles.value.map((file) => file.name).join('|'), filesInfo.value, replaceAttachments.value], () => { if (noticeEnabled.value && !mailContentEdited.value) generateMailContent() })
-function onBeforeUnload(event: BeforeUnloadEvent) { if (!isDirty.value && !publishing.value) return; event.preventDefault(); event.returnValue = '' }
-function onDocumentClick(event: MouseEvent) { const target = event.target instanceof HTMLElement ? event.target : null; const tab = target?.closest('.el-tabs__item'); if (!tab || tab.classList.contains('is-active')) return; if (!isDirty.value && !publishing.value) return; if (!window.confirm('当前页面有未保存的编辑内容，确认切换页面吗？')) { event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation() } else { baseline.value = snapshot(); emit('dirty-change', false) } }
-function statusLabel(row: unknown, field: 'release_status' | 'file_status' | 'wiki_status' | 'index_status' | 'mail_status'): string { const record = row as Record<string, unknown>; return String(record[`${field}_label`] || record[field] || '') }
-function onFileChange(_file: UploadFile, files: UploadFiles) { selectedFiles.value = files.map((item) => item.raw).filter(Boolean) as File[] }
-function onFileRemove(_file: UploadFile, files: UploadFiles) { selectedFiles.value = files.map((item) => item.raw).filter(Boolean) as File[] }
-async function loadReleases() { if (!projectId.value || busy.value) return; loadingReleases.value = true; try { releases.value = await listReleases(projectId.value, filterProductLine.value) } catch (error) { ElMessage.error(friendlyReleaseError(errorMessage(error))) } finally { loadingReleases.value = false } }
-async function reloadAll() { if (busy.value) return; selectedWikiTitle.value = ''; baseline.value = ''; publishHistory.value = []; mailHistory.value = []; await loadCategories(); await loadReleases() }
-async function loadCategories() { if (!projectId.value) return; try { const data = await getProjectReleaseCategories(projectId.value); projectCategories.value = data.categories; projectStructure.value = data.project_structure; projectStructureLabel.value = data.project_structure_label; versionLayoutLabel.value = data.version_layout_label; const values = new Set(projectCategories.value.map((item) => item.title || item.key)); if (filterProductLine.value && !values.has(filterProductLine.value)) filterProductLine.value = ''; if (form.product_line && !values.has(form.product_line)) form.product_line = '' } catch (error) { projectCategories.value = []; projectStructure.value = ''; projectStructureLabel.value = ''; versionLayoutLabel.value = ''; ElMessage.error(friendlyReleaseError(errorMessage(error))) } }
-async function loadDetail() { if (!projectId.value || !selectedWikiTitle.value || busy.value) return; try { const detail = await getReleaseDetail(projectId.value, selectedWikiTitle.value); form.version_name = detail.version_name; form.release_date = detail.release_date; form.commit = detail.commit; form.product_line = detail.product_line; form.changelog = detail.changelog; filesInfo.value = detail.files_info; selectedFiles.value = []; replaceAttachments.value = false; noticeEnabled.value = false; mailSubject.value = ''; mailBody.value = ''; canRetryNotice.value = false; await loadHistories(); baseline.value = snapshot() } catch (error) { ElMessage.error(friendlyReleaseError(errorMessage(error))) } }
-async function loadHistories() { if (!projectId.value || !selectedWikiTitle.value) return; const [publishData, mailData] = await Promise.all([getPublishHistory({ project_id: projectId.value, wiki_title: selectedWikiTitle.value, version_name: form.version_name, limit: 20 }), getMailHistory({ project_id: projectId.value, wiki_title: selectedWikiTitle.value, version_name: form.version_name, limit: 20 })]); publishHistory.value = publishData.items; mailHistory.value = mailData.items }
-async function loadHistoriesQuietly() { try { await loadHistories() } catch (error) { ElMessage.warning(`历史记录刷新失败：${friendlyReleaseError(errorMessage(error))}`) } }
-async function loadContacts() { try { const data = await getContacts(mailScope.value); contactsTo.value = data.contacts_to; contactsCc.value = data.contacts_cc; contactTemplates.value = data.contact_templates || []; selectedTemplateNames.value = []; mailTo.value = []; mailCc.value = [] } catch (error) { ElMessage.error(friendlyReleaseError(errorMessage(error))) } }
-function contactLabel(email: string): string { const key = email.trim().toLowerCase(); for (const template of contactTemplates.value) { const contact = [...template.contacts_to, ...template.contacts_cc].find((item) => item.email.trim().toLowerCase() === key); if (contact) return `${contact.name || contact.email.split('@')[0]} <${contact.email}>` } return email }
-function applyContactTemplates() { const selected = contactTemplates.value.filter((item) => selectedTemplateNames.value.includes(item.name)); mailTo.value = mergeEmails(selected.map((item) => item.contacts_to.map((contact) => contact.email))); mailCc.value = mergeEmails(selected.map((item) => item.contacts_cc.map((contact) => contact.email))) }
-function attachmentNames(): string[] { const selected = selectedFiles.value.map((file) => file.name).filter(Boolean); if (replaceAttachments.value || selected.length) return selected; return filesInfo.value.split(/\r?\n/).map((line) => line.replace(/^-\s*/, '').trim().split(/\s+/)[0]).filter((item) => item && item !== '（无已有附件）') }
-function generateMailContent() { mailSubject.value = buildMailSubject(mailScope.value, attachmentNames(), form.version_name, form.release_date); mailBody.value = buildMailBody(mailScope.value, attachmentNames(), form.version_name, form.release_date, form.commit, form.changelog) }
-function resetMailContent() { mailContentEdited.value = false; generateMailContent() }
-function buildReleaseFormData(): FormData { const data = new FormData(); data.append('project_id', projectId.value); data.append('version_name', form.version_name); data.append('release_date', form.release_date); data.append('commit', form.commit); data.append('product_line', form.product_line); data.append('changelog', form.changelog); data.append('replace_attachments', String(replaceAttachments.value)); data.append('edit_title', selectedWikiTitle.value); data.append('notice_enabled', String(noticeEnabled.value)); data.append('mail_scope', mailScope.value); data.append('mail_to', [mailTo.value.join(','), manualMailTo.value].filter(Boolean).join(',')); data.append('mail_cc', [mailCc.value.join(','), manualMailCc.value].filter(Boolean).join(',')); data.append('mail_subject', mailSubject.value); data.append('mail_body', mailBody.value); selectedFiles.value.forEach((file) => data.append('files', file)); return data }
-function buildNoticeFormData(sendType = 'manual'): FormData { const data = new FormData(); data.append('project_id', projectId.value); data.append('wiki_title', selectedWikiTitle.value); data.append('version_name', form.version_name); data.append('mail_scope', mailScope.value); data.append('mail_to', [mailTo.value.join(','), manualMailTo.value].filter(Boolean).join(',')); data.append('mail_cc', [mailCc.value.join(','), manualMailCc.value].filter(Boolean).join(',')); data.append('mail_subject', mailSubject.value); data.append('mail_body', mailBody.value); data.append('send_type', sendType); selectedFiles.value.forEach((file) => data.append('files', file)); return data }
-function validateBeforeSubmit(): boolean { const errors = validateReleaseInput({ projectId: projectId.value, selectedWikiTitle: selectedWikiTitle.value, requireSelectedVersion: true, versionName: form.version_name, releaseDate: form.release_date, commit: form.commit, changelog: form.changelog, files: selectedFiles.value, noticeEnabled: noticeEnabled.value, mailTo: mailTo.value, manualMailTo: manualMailTo.value, mailSubject: mailSubject.value, mailBody: mailBody.value }); if (!errors.length) return true; logs.value = errors.map((item) => `前端校验失败：${item}`); logDialogVisible.value = true; ElMessage.warning(errors[0]); return false }
-function confirmPreviewDialog() { previewResolver?.(true); previewResolver = null }
-function cancelPreviewDialog() { previewResolver?.(false); previewResolver = null }
-async function confirmPreview(): Promise<boolean> { const preview = await previewRelease(buildReleaseFormData()); logs.value = preview.logs || []; previewPlan.value = preview; previewDialogVisible.value = true; return new Promise((resolve) => { previewResolver = resolve }) }
-function handleFailure(error: unknown) { const message = friendlyReleaseError(errorMessage(error)); const backendLogs = errorLogs(error); logs.value = backendLogs.length ? [...backendLogs, `执行失败：${message}`] : [`执行失败：${message}`]; ElMessage.error(message) }
-async function publish() { if (publishing.value) return; if (!validateBeforeSubmit()) return; publishing.value = true; status.value = ''; canRetryNotice.value = false; logs.value = ['正在生成更新前预览']; logDialogVisible.value = true; try { const confirmed = await confirmPreview(); if (!confirmed) { logs.value = ['已取消更新']; return } logs.value = ['已确认更新，等待后端执行']; const result = await publishRelease(buildReleaseFormData()); releases.value = result.releases; logs.value = result.logs || []; selectedWikiTitle.value = result.title; canRetryNotice.value = noticeEnabled.value && result.mail_status === 'failed'; status.value = [`更新完成：${result.title}`, result.result_summary, result.notice_message].filter(Boolean).join('\n'); await loadHistoriesQuietly(); baseline.value = snapshot(); ElMessage.success('更新流程完成') } catch (error) { handleFailure(error) } finally { publishing.value = false; logDialogVisible.value = true } }
-async function retryNotice() { if (retryingNotice.value) return; if (!selectedWikiTitle.value) return ElMessage.warning('没有可发送邮件的版本'); retryingNotice.value = true; logs.value = ['正在重发邮件']; logDialogVisible.value = true; try { const result = await sendReleaseNotice(buildNoticeFormData('retry')); logs.value = result.logs || []; status.value = `${status.value}\n重发邮件：成功，${result.message}`; canRetryNotice.value = false; await loadHistoriesQuietly(); ElMessage.success('重发邮件成功') } catch (error) { handleFailure(error) } finally { retryingNotice.value = false; logDialogVisible.value = true } }
-async function openResend(value: unknown) { if (busy.value) return; const row = value as ReleaseSummary; try { const detail = await getReleaseDetail(projectId.value, row.title); resendTarget.wikiTitle = row.title; resendTarget.versionName = detail.version_name || row.version; resendTarget.releaseDate = detail.release_date || row.date; resendTarget.commit = detail.commit || ''; resendTarget.changelog = detail.changelog || ''; resendTarget.files = detail.files || []; resendVisible.value = true } catch (error) { ElMessage.error(friendlyReleaseError(errorMessage(error))) } }
-function onResendSent(result: { message: string; logs: string[] }) { logs.value = result.logs || []; status.value = `补发邮件：成功，${result.message}`; logDialogVisible.value = true; if (selectedWikiTitle.value && selectedWikiTitle.value === resendTarget.wikiTitle) loadHistoriesQuietly(); ElMessage.success('补发邮件成功') }
-function onResendFailed(result: { message: string; logs: string[] }) { logs.value = result.logs || [`补发邮件失败：${result.message}`]; status.value = `补发邮件失败：${result.message}`; logDialogVisible.value = true; if (selectedWikiTitle.value && selectedWikiTitle.value === resendTarget.wikiTitle) loadHistoriesQuietly() }
-async function recoverHistory(value: unknown, action: 'rebuild_index' | 'continue') { const row = value as PublishHistoryItem; if (recoveringHistoryId.value) return; try { const actionLabel = row.recover_actions?.find((item) => item.action === action)?.label || action; await ElMessageBox.confirm(`确认执行恢复操作：${actionLabel}？`, '恢复发布记录', { confirmButtonText: '确认执行', cancelButtonText: '取消', type: 'warning' }); recoveringHistoryId.value = row.id; recoveringAction.value = action; logs.value = [`正在执行恢复操作：${actionLabel}`]; logDialogVisible.value = true; const result = await recoverPublishHistory(row.id, action); logs.value = result.logs || []; status.value = result.message; await loadHistoriesQuietly(); if (action === 'continue') await loadReleases(); ElMessage.success(result.message) } catch (error) { if (error === 'cancel' || error === 'close') return; const message = friendlyReleaseError(errorMessage(error)); if (message === 'cancel' || message === 'close') return; const backendLogs = errorLogs(error); logs.value = backendLogs.length ? [...backendLogs, `执行失败：${message}`] : [`执行失败：${message}`]; ElMessage.error(message) } finally { recoveringHistoryId.value = null; recoveringAction.value = '' } }
-onMounted(async () => { window.addEventListener('beforeunload', onBeforeUnload); document.addEventListener('click', onDocumentClick, true); await loadContacts(); await loadCategories(); await loadReleases() })
-onBeforeUnmount(() => { window.removeEventListener('beforeunload', onBeforeUnload); document.removeEventListener('click', onDocumentClick, true); emit('dirty-change', false) })
+watch(() => props.mailVersion, () => { void loadContacts() })
+watch(
+  () => [
+    noticeEnabled.value,
+    projectId.value,
+    mailScope.value,
+    form.version_name,
+    form.release_date,
+    form.commit,
+    form.product_line,
+    form.changelog,
+    selectedFiles.value.map((file) => file.name).join('|'),
+    filesInfo.value,
+    replaceAttachments.value,
+  ],
+  () => {
+    if (noticeEnabled.value && !mailContentEdited.value) generateMailContent()
+  }
+)
+
+function onBeforeUnload(event: BeforeUnloadEvent) {
+  if (!isDirty.value && !publishing.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+function statusLabel(row: unknown, field: 'release_status' | 'file_status' | 'wiki_status' | 'index_status' | 'mail_status'): string {
+  const record = row as Record<string, unknown>
+  return String(record[`${field}_label`] || record[field] || '')
+}
+
+function onFileChange(_file: UploadFile, files: UploadFiles) {
+  selectedFiles.value = files.map((item) => item.raw).filter(Boolean) as File[]
+}
+
+function onFileRemove(_file: UploadFile, files: UploadFiles) {
+  selectedFiles.value = files.map((item) => item.raw).filter(Boolean) as File[]
+}
+
+function clearUploadedFiles() {
+  selectedFiles.value = []
+  uploadRef.value?.clearFiles()
+}
+
+async function fetchReleases() {
+  if (!projectId.value) return
+  const reqId = ++releasesReqId
+  loadingReleases.value = true
+  try {
+    const data = await listReleases(projectId.value, filterProductLine.value)
+    if (reqId !== releasesReqId) return
+    releases.value = data
+  } catch (error) {
+    if (reqId !== releasesReqId) return
+    ElMessage.error(friendlyReleaseError(errorMessage(error)))
+  } finally {
+    if (reqId === releasesReqId) loadingReleases.value = false
+  }
+}
+
+async function loadReleases() {
+  if (busy.value) return
+  await fetchReleases()
+}
+
+async function reloadAll() {
+  if (busy.value) return
+  selectedWikiTitle.value = ''
+  baseline.value = ''
+  publishHistory.value = []
+  mailHistory.value = []
+  clearUploadedFiles()
+  await loadCategories()
+  await loadReleases()
+}
+
+async function loadCategories() {
+  if (!projectId.value) return
+  const reqId = ++categoriesReqId
+  try {
+    const data = await getProjectReleaseCategories(projectId.value)
+    if (reqId !== categoriesReqId) return
+    projectCategories.value = data.categories
+    projectStructure.value = data.project_structure
+    projectStructureLabel.value = data.project_structure_label
+    versionLayoutLabel.value = data.version_layout_label
+    const values = new Set(projectCategories.value.map((item) => item.title || item.key))
+    if (filterProductLine.value && !values.has(filterProductLine.value)) filterProductLine.value = ''
+    if (form.product_line && !values.has(form.product_line)) form.product_line = ''
+  } catch (error) {
+    if (reqId !== categoriesReqId) return
+    projectCategories.value = []
+    projectStructure.value = ''
+    projectStructureLabel.value = ''
+    versionLayoutLabel.value = ''
+    ElMessage.error(friendlyReleaseError(errorMessage(error)))
+  }
+}
+
+async function loadDetail() {
+  if (!projectId.value || !selectedWikiTitle.value || busy.value) return
+  const reqId = ++detailReqId
+  try {
+    const detail = await getReleaseDetail(projectId.value, selectedWikiTitle.value)
+    if (reqId !== detailReqId) return
+    form.version_name = detail.version_name
+    form.release_date = detail.release_date
+    form.commit = detail.commit
+    form.product_line = detail.product_line
+    form.changelog = detail.changelog
+    filesInfo.value = detail.files_info
+    clearUploadedFiles()
+    replaceAttachments.value = false
+    noticeEnabled.value = false
+    mailSubject.value = ''
+    mailBody.value = ''
+    canRetryNotice.value = false
+    await loadHistories(reqId)
+    if (reqId !== detailReqId) return
+    baseline.value = snapshot()
+  } catch (error) {
+    if (reqId !== detailReqId) return
+    ElMessage.error(friendlyReleaseError(errorMessage(error)))
+  }
+}
+
+async function loadHistories(expectedDetailReqId?: number) {
+  if (!projectId.value || !selectedWikiTitle.value) return
+  const [publishData, mailData] = await Promise.all([
+    getPublishHistory({
+      project_id: projectId.value,
+      wiki_title: selectedWikiTitle.value,
+      version_name: form.version_name,
+      limit: 20,
+    }),
+    getMailHistory({
+      project_id: projectId.value,
+      wiki_title: selectedWikiTitle.value,
+      version_name: form.version_name,
+      limit: 20,
+    }),
+  ])
+  if (expectedDetailReqId !== undefined && expectedDetailReqId !== detailReqId) return
+  publishHistory.value = publishData.items
+  mailHistory.value = mailData.items
+}
+
+async function loadHistoriesQuietly() {
+  try {
+    await loadHistories()
+  } catch (error) {
+    ElMessage.warning(`历史记录刷新失败：${friendlyReleaseError(errorMessage(error))}`)
+  }
+}
+
+async function loadContacts() {
+  const reqId = ++contactsReqId
+  try {
+    const data = await getContacts(mailScope.value)
+    if (reqId !== contactsReqId) return
+    contactsTo.value = data.contacts_to
+    contactsCc.value = data.contacts_cc
+    contactPeople.value = [...(data.contacts_to_people || []), ...(data.contacts_cc_people || [])]
+    contactTemplates.value = data.contact_templates || []
+    selectedTemplateNames.value = []
+    mailTo.value = []
+    mailCc.value = []
+  } catch (error) {
+    if (reqId !== contactsReqId) return
+    ElMessage.error(friendlyReleaseError(errorMessage(error)))
+  }
+}
+
+function contactLabel(email: string): string {
+  const key = email.trim().toLowerCase()
+  const named = contactPeople.value.find((item) => item.email.trim().toLowerCase() === key)
+  if (named) return `${named.name || named.email.split('@')[0]} <${named.email}>`
+  for (const template of contactTemplates.value) {
+    const contact = [...template.contacts_to, ...template.contacts_cc].find(
+      (item) => item.email.trim().toLowerCase() === key
+    )
+    if (contact) return `${contact.name || contact.email.split('@')[0]} <${contact.email}>`
+  }
+  return email
+}
+
+function applyContactTemplates() {
+  const selected = contactTemplates.value.filter((item) => selectedTemplateNames.value.includes(item.name))
+  mailTo.value = mergeEmails(selected.map((item) => item.contacts_to.map((contact) => contact.email)))
+  mailCc.value = mergeEmails(selected.map((item) => item.contacts_cc.map((contact) => contact.email)))
+}
+
+function attachmentNames(): string[] {
+  const selected = selectedFiles.value.map((file) => file.name).filter(Boolean)
+  if (replaceAttachments.value || selected.length) return selected
+  return filesInfo.value
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^-\s*/, '').trim().split(/\s+/)[0])
+    .filter((item) => item && item !== '（无已有附件）')
+}
+
+function generateMailContent() {
+  mailSubject.value = buildMailSubject(mailScope.value, attachmentNames(), form.version_name, form.release_date)
+  mailBody.value = buildMailBody(
+    mailScope.value,
+    attachmentNames(),
+    form.version_name,
+    form.release_date,
+    form.commit,
+    form.changelog
+  )
+}
+
+function resetMailContent() {
+  mailContentEdited.value = false
+  generateMailContent()
+}
+
+function buildReleaseFormData(): FormData {
+  const data = new FormData()
+  data.append('project_id', projectId.value)
+  data.append('version_name', form.version_name)
+  data.append('release_date', form.release_date)
+  data.append('commit', form.commit)
+  data.append('product_line', form.product_line)
+  data.append('changelog', form.changelog)
+  data.append('replace_attachments', String(replaceAttachments.value))
+  data.append('edit_title', selectedWikiTitle.value)
+  data.append('notice_enabled', String(noticeEnabled.value))
+  data.append('mail_scope', mailScope.value)
+  data.append('mail_to', [mailTo.value.join(','), manualMailTo.value].filter(Boolean).join(','))
+  data.append('mail_cc', [mailCc.value.join(','), manualMailCc.value].filter(Boolean).join(','))
+  data.append('mail_subject', mailSubject.value)
+  data.append('mail_body', mailBody.value)
+  selectedFiles.value.forEach((file) => data.append('files', file))
+  return data
+}
+
+function buildNoticeFormData(sendType = 'manual'): FormData {
+  const data = new FormData()
+  data.append('project_id', projectId.value)
+  data.append('wiki_title', selectedWikiTitle.value)
+  data.append('version_name', form.version_name)
+  data.append('mail_scope', mailScope.value)
+  data.append('mail_to', [mailTo.value.join(','), manualMailTo.value].filter(Boolean).join(','))
+  data.append('mail_cc', [mailCc.value.join(','), manualMailCc.value].filter(Boolean).join(','))
+  data.append('mail_subject', mailSubject.value)
+  data.append('mail_body', mailBody.value)
+  data.append('send_type', sendType)
+  selectedFiles.value.forEach((file) => data.append('files', file))
+  return data
+}
+
+function validateBeforeSubmit(): boolean {
+  const errors = validateReleaseInput({
+    projectId: projectId.value,
+    selectedWikiTitle: selectedWikiTitle.value,
+    requireSelectedVersion: true,
+    productLine: form.product_line,
+    requireProductLine: projectStructure.value === 'multi_model',
+    versionName: form.version_name,
+    releaseDate: form.release_date,
+    commit: form.commit,
+    changelog: form.changelog,
+    files: selectedFiles.value,
+    noticeEnabled: noticeEnabled.value,
+    mailTo: mailTo.value,
+    manualMailTo: manualMailTo.value,
+    mailSubject: mailSubject.value,
+    mailBody: mailBody.value,
+  })
+  if (!errors.length) return true
+  logs.value = errors.map((item) => `前端校验失败：${item}`)
+  logDialogVisible.value = true
+  ElMessage.warning(errors[0])
+  return false
+}
+
+function confirmPreviewDialog() {
+  previewResolver?.(true)
+  previewResolver = null
+}
+
+function cancelPreviewDialog() {
+  previewResolver?.(false)
+  previewResolver = null
+}
+
+async function confirmPreview(): Promise<boolean> {
+  const preview = await previewRelease(buildReleaseFormData())
+  logs.value = preview.logs || []
+  previewPlan.value = preview
+  previewDialogVisible.value = true
+  return new Promise((resolve) => {
+    previewResolver = resolve
+  })
+}
+
+function handleFailure(error: unknown) {
+  const message = friendlyReleaseError(errorMessage(error))
+  const backendLogs = errorLogs(error)
+  logs.value = backendLogs.length ? [...backendLogs, `执行失败：${message}`] : [`执行失败：${message}`]
+  ElMessage.error(message)
+}
+
+async function publish() {
+  if (publishing.value) return
+  if (!validateBeforeSubmit()) return
+  publishing.value = true
+  status.value = ''
+  canRetryNotice.value = false
+  logs.value = ['正在生成更新前预览']
+  let cancelled = false
+  try {
+    const confirmed = await confirmPreview()
+    if (!confirmed) {
+      cancelled = true
+      logs.value = ['已取消更新']
+      return
+    }
+    logs.value = ['已确认更新，等待后端执行']
+    logDialogVisible.value = true
+    const result = await publishRelease(buildReleaseFormData())
+    logs.value = result.logs || []
+    selectedWikiTitle.value = result.title
+    canRetryNotice.value = noticeEnabled.value && result.mail_status === 'failed'
+    status.value = [`更新完成：${result.title}`, result.result_summary, result.notice_message].filter(Boolean).join('\n')
+    clearUploadedFiles()
+    if (!filterProductLine.value || filterProductLine.value !== form.product_line) {
+      await fetchReleases()
+    } else {
+      releases.value = result.releases
+    }
+    await loadHistoriesQuietly()
+    baseline.value = snapshot()
+    ElMessage.success('更新流程完成')
+  } catch (error) {
+    handleFailure(error)
+    logDialogVisible.value = true
+  } finally {
+    publishing.value = false
+    if (!cancelled) logDialogVisible.value = true
+  }
+}
+
+async function retryNotice() {
+  if (retryingNotice.value) return
+  if (!selectedWikiTitle.value) return ElMessage.warning('没有可发送邮件的版本')
+  retryingNotice.value = true
+  logs.value = ['正在重发邮件']
+  logDialogVisible.value = true
+  try {
+    const result = await sendReleaseNotice(buildNoticeFormData('retry'))
+    logs.value = result.logs || []
+    status.value = `${status.value}\n重发邮件：成功，${result.message}`
+    canRetryNotice.value = false
+    await loadHistoriesQuietly()
+    ElMessage.success('重发邮件成功')
+  } catch (error) {
+    handleFailure(error)
+  } finally {
+    retryingNotice.value = false
+    logDialogVisible.value = true
+  }
+}
+
+async function openResend(value: unknown) {
+  if (busy.value) return
+  const row = value as ReleaseSummary
+  try {
+    const detail = await getReleaseDetail(projectId.value, row.title)
+    resendTarget.wikiTitle = row.title
+    resendTarget.versionName = detail.version_name || row.version
+    resendTarget.releaseDate = detail.release_date || row.date
+    resendTarget.commit = detail.commit || ''
+    resendTarget.changelog = detail.changelog || ''
+    resendTarget.files = detail.files || []
+    resendVisible.value = true
+  } catch (error) {
+    ElMessage.error(friendlyReleaseError(errorMessage(error)))
+  }
+}
+
+function onResendSent(result: { message: string; logs: string[] }) {
+  logs.value = result.logs || []
+  status.value = `补发邮件：成功，${result.message}`
+  logDialogVisible.value = true
+  if (selectedWikiTitle.value && selectedWikiTitle.value === resendTarget.wikiTitle) {
+    void loadHistoriesQuietly()
+  }
+  ElMessage.success('补发邮件成功')
+}
+
+function onResendFailed(result: { message: string; logs: string[] }) {
+  logs.value = result.logs || [`补发邮件失败：${result.message}`]
+  status.value = `补发邮件失败：${result.message}`
+  logDialogVisible.value = true
+  if (selectedWikiTitle.value && selectedWikiTitle.value === resendTarget.wikiTitle) {
+    void loadHistoriesQuietly()
+  }
+}
+
+async function recoverHistory(value: unknown, action: 'rebuild_index' | 'continue') {
+  const row = value as PublishHistoryItem
+  if (recoveringHistoryId.value !== null) return
+  const actionLabel = row.recover_actions?.find((item) => item.action === action)?.label || action
+  try {
+    await ElMessageBox.confirm(`确认执行恢复操作：${actionLabel}？`, '恢复发布记录', {
+      confirmButtonText: '确认执行',
+      cancelButtonText: '取消',
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+  recoveringHistoryId.value = row.id
+  recoveringAction.value = action
+  logs.value = [`正在执行恢复操作：${actionLabel}`]
+  logDialogVisible.value = true
+  try {
+    const result = await recoverPublishHistory(row.id, action)
+    logs.value = result.logs || []
+    status.value = result.message
+    await loadHistoriesQuietly()
+    if (action === 'continue') await fetchReleases()
+    ElMessage.success(result.message)
+  } catch (error) {
+    const message = friendlyReleaseError(errorMessage(error))
+    const backendLogs = errorLogs(error)
+    logs.value = backendLogs.length ? [...backendLogs, `执行失败：${message}`] : [`执行失败：${message}`]
+    ElMessage.error(message)
+  } finally {
+    recoveringHistoryId.value = null
+    recoveringAction.value = ''
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('beforeunload', onBeforeUnload)
+  await loadContacts()
+  await loadCategories()
+  await loadReleases()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload)
+  emit('dirty-change', false)
+})
 </script>

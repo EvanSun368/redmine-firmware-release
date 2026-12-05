@@ -7,6 +7,7 @@ export type ReleaseValidationInput = {
   commit?: string
   changelog?: string
   productLine?: string
+  requireProductLine?: boolean
   files?: File[]
   noticeEnabled?: boolean
   mailTo?: string[]

@@ -12,6 +12,7 @@ from .dependencies import _current_client, _current_session, _json_error, _requi
 from .index_sync import IndexSync
 from .redmine_api import RedmineClient
 from .release_helpers import invalidate_release_rows
+from .release_lock import PublishLockTimeout, acquire_publish_lock
 from .release_mode_converter import ReleaseModeConverter
 from .wiki_config import CONFIG_PAGE_TITLE
 from .wiki_templates import TEMPLATE_CHOICES, build_config_template, validate_config_text
@@ -51,7 +52,7 @@ def register_wiki_config_routes(app: FastAPI) -> None:
         _require_admin(session)
         text = build_config_template(payload.template_key or "single_list", payload.project_id)
         ok, msg = validate_config_text(text)
-        return {"text": text, "message": msg if ok else msg}
+        return {"text": text, "message": msg}
 
     @app.post("/api/wiki-config/check")
     def api_check_wiki_config(
@@ -78,11 +79,27 @@ def register_wiki_config_routes(app: FastAPI) -> None:
         client: RedmineClient = Depends(_current_client),
     ) -> Dict[str, Any]:
         _require_admin(session)
-        sync = IndexSync(client, project_id)
-        created, linked = sync.ensure_structure_pages()
-        preview = sync.preview_refresh_all()
-        updated_count = sync.refresh_all()
+        lock_key = f"project:{project_id}".lower()
+        try:
+            with acquire_publish_lock(lock_key):
+                sync = IndexSync(client, project_id)
+                created, linked = sync.ensure_structure_pages()
+                preview = sync.preview_refresh_all()
+                updated_count = sync.refresh_all()
+        except PublishLockTimeout as exc:
+            raise _json_error(str(exc), status_code=409) from exc
         invalidate_release_rows(project_id)
+        record_audit(
+            actor=session.get("user_login", ""),
+            action="wiki_index_refreshed",
+            target_type="wiki_config",
+            target_id=project_id,
+            details={
+                "updated_release_count": updated_count,
+                "created_pages": created,
+                "linked_pages": linked,
+            },
+        )
         return {
             "ok": True,
             "updated_release_count": updated_count,
@@ -111,7 +128,12 @@ def register_wiki_config_routes(app: FastAPI) -> None:
         client: RedmineClient = Depends(_current_client),
     ) -> Dict[str, Any]:
         _require_admin(session)
-        result = ReleaseModeConverter(client, project_id).convert(payload.target_mode)
+        lock_key = f"project:{project_id}".lower()
+        try:
+            with acquire_publish_lock(lock_key):
+                result = ReleaseModeConverter(client, project_id).convert(payload.target_mode)
+        except PublishLockTimeout as exc:
+            raise _json_error(str(exc), status_code=409) from exc
         invalidate_release_rows(project_id)
         record_audit(
             actor=session.get("user_login", ""),
@@ -151,18 +173,23 @@ def register_wiki_config_routes(app: FastAPI) -> None:
         ok, msg = validate_config_text(payload.text or "")
         if not ok:
             raise _json_error(msg)
-        current = client.get_wiki_page(project_id, CONFIG_PAGE_TITLE)
-        client.put_wiki_page(
-            project_id,
-            CONFIG_PAGE_TITLE,
-            payload.text,
-            "release tool config update",
-            version=(current or {}).get("version"),
-        )
-        invalidate_release_rows(project_id)
-        sync = IndexSync(client, project_id)
-        created, linked = sync.ensure_structure_pages()
-        status = sync.structure_page_status(created, linked)
+        lock_key = f"project:{project_id}".lower()
+        try:
+            with acquire_publish_lock(lock_key):
+                current = client.get_wiki_page(project_id, CONFIG_PAGE_TITLE)
+                client.put_wiki_page(
+                    project_id,
+                    CONFIG_PAGE_TITLE,
+                    payload.text,
+                    "release tool config update",
+                    version=(current or {}).get("version"),
+                )
+                invalidate_release_rows(project_id)
+                sync = IndexSync(client, project_id)
+                created, linked = sync.ensure_structure_pages()
+                status = sync.structure_page_status(created, linked)
+        except PublishLockTimeout as exc:
+            raise _json_error(str(exc), status_code=409) from exc
         record_audit(
             actor=session.get("user_login", ""),
             action="wiki_config_updated",

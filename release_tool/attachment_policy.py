@@ -9,9 +9,16 @@ from typing import BinaryIO, Iterable, Union
 
 from .redmine_api import RedmineError
 
-MAX_ATTACHMENT_BYTES = int(os.environ.get("RELEASE_TOOL_MAX_ATTACHMENT_MB", "200")) * 1024 * 1024
-MAX_TOTAL_ATTACHMENT_BYTES = int(os.environ.get("RELEASE_TOOL_MAX_TOTAL_ATTACHMENT_MB", "800")) * 1024 * 1024
-MAX_MAIL_ATTACHMENT_BYTES = int(os.environ.get("RELEASE_TOOL_MAX_MAIL_ATTACHMENT_MB", "50")) * 1024 * 1024
+def _env_positive_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, str(default))))
+    except ValueError:
+        return default
+
+
+MAX_ATTACHMENT_BYTES = _env_positive_int("RELEASE_TOOL_MAX_ATTACHMENT_MB", 200) * 1024 * 1024
+MAX_TOTAL_ATTACHMENT_BYTES = _env_positive_int("RELEASE_TOOL_MAX_TOTAL_ATTACHMENT_MB", 800) * 1024 * 1024
+MAX_MAIL_ATTACHMENT_BYTES = _env_positive_int("RELEASE_TOOL_MAX_MAIL_ATTACHMENT_MB", 50) * 1024 * 1024
 AttachmentContent = Union[bytes, BinaryIO, Path]
 
 
@@ -57,9 +64,19 @@ def sha256_hex(content: AttachmentContent) -> str:
 
 
 def validate_attachment(filename: str, content: AttachmentContent) -> None:
-    name = (filename or "").strip()
+    raw_name = filename or ""
+    name = raw_name.strip()
     if not name:
         raise RedmineError("附件文件名为空")
+    if (
+        any(ord(ch) < 32 for ch in raw_name)
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or "-->" in name
+        or "<!--" in name
+    ):
+        raise RedmineError(f"附件文件名不合法：{name}")
     size = content_size(content)
     if size <= 0:
         raise RedmineError(f"附件为空：{name}")

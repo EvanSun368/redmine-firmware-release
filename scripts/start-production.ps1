@@ -28,7 +28,15 @@ function Import-EnvFile {
         if ($pair.Count -ne 2) {
             return
         }
-        [Environment]::SetEnvironmentVariable($pair[0].Trim(), $pair[1].Trim(), "Process")
+        $key = $pair[0].Trim()
+        $val = $pair[1].Trim()
+        if ($val.Length -ge 2 -and (
+            ($val.StartsWith('"') -and $val.EndsWith('"')) -or
+            ($val.StartsWith("'") -and $val.EndsWith("'"))
+        )) {
+            $val = $val.Substring(1, $val.Length - 2)
+        }
+        [Environment]::SetEnvironmentVariable($key, $val, "Process")
     }
 }
 
@@ -43,8 +51,10 @@ Import-EnvFile $EnvFile
 if ($AllowInsecureHttp) {
     $env:RELEASE_TOOL_ALLOW_INSECURE_HTTP = "1"
     # Secure cookies are not sent over plain HTTP. LAN HTTP mode must disable it
-    # so login sessions continue to work from other machines on the intranet.
+    # and clear TLS cert/key paths so session_cookie_secure() stays False.
     $env:RELEASE_TOOL_SESSION_COOKIE_SECURE = "0"
+    $env:RELEASE_TOOL_TLS_CERTFILE = ""
+    $env:RELEASE_TOOL_TLS_KEYFILE = ""
 }
 
 if (-not (Test-Path $VenvPython)) {

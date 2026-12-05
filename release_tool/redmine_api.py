@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import time
 from pathlib import Path
-from typing import Any
-from urllib.parse import quote
+from typing import Any, Iterator, Optional
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 
@@ -57,6 +58,37 @@ class RedmineClient:
             self.session.headers.update({"X-Redmine-API-Key": api_key})
         else:
             self.session.auth = (username, password)
+
+    def close(self) -> None:
+        close_fn = getattr(self.session, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __enter__(self) -> RedmineClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _effective_timeout(self, read_timeout: int) -> tuple[int, int] | int:
+        if isinstance(self.session, requests.Session):
+            return (min(10, read_timeout), read_timeout)
+        return read_timeout
+
+    def _validate_same_origin_url(self, url: str) -> str:
+        raw = (url or "").strip()
+        if not raw or raw.startswith("//"):
+            raise RedmineError(f"拒绝访问非法或非同源地址：{url}")
+        resolved = f"{self.base_url}{raw}" if raw.startswith("/") else raw
+        base_parsed = urlparse(self.base_url)
+        target_parsed = urlparse(resolved)
+        if (
+            target_parsed.scheme.lower() not in {"http", "https"}
+            or target_parsed.scheme.lower() != base_parsed.scheme.lower()
+            or target_parsed.netloc.lower() != base_parsed.netloc.lower()
+        ):
+            raise RedmineError(f"拒绝访问非同源附件地址：{url}")
+        return resolved
 
     def _retry_count(self) -> int:
         try:
@@ -110,7 +142,12 @@ class RedmineClient:
         resp: requests.Response | None = None
         for attempt in range(1, max_attempts + 1):
             try:
-                resp = self.session.request(method, self._url(path), timeout=self._request_timeout(), **kwargs)
+                resp = self.session.request(
+                    method,
+                    self._url(path),
+                    timeout=self._effective_timeout(self._request_timeout()),
+                    **kwargs,
+                )
             except requests.RequestException as exc:
                 last_error = exc
                 if attempt < max_attempts:
@@ -156,16 +193,20 @@ class RedmineClient:
         membership_param = "&membership=true" if membership else ""
         while True:
             data = self._request("GET", f"/projects.json?limit={limit}&offset={offset}{membership_param}")
-            batch = data.get("projects", [])
+            if not isinstance(data, dict):
+                break
+            batch = data.get("projects") or []
+            if not batch:
+                break
             projects.extend(batch)
             total = data.get("total_count", len(projects))
-            offset += limit
-            if offset >= total:
+            offset += len(batch)
+            if offset >= int(total or 0):
                 break
         return [p for p in projects if p.get("status") != 5]
 
     def get_wiki_index(self, project_id: str) -> list[dict[str, Any]]:
-        data = self._request("GET", f"/projects/{quote(project_id)}/wiki/index.json")
+        data = self._request("GET", f"/projects/{quote(project_id, safe='')}/wiki/index.json")
         return data.get("wiki_pages", [])
 
     def get_wiki_page(self, project_id: str, title: str, *, include_attachments: bool = False) -> dict[str, Any] | None:
@@ -173,7 +214,7 @@ class RedmineClient:
         try:
             data = self._request(
                 "GET",
-                f"/projects/{quote(project_id)}/wiki/{quote(title, safe='')}.json{suffix}",
+                f"/projects/{quote(project_id, safe='')}/wiki/{quote(title, safe='')}.json{suffix}",
             )
             return data.get("wiki_page")
         except RedmineNotFound:
@@ -198,7 +239,7 @@ class RedmineClient:
             payload["wiki_page"]["version"] = int(version)
         self._request(
             "PUT",
-            f"/projects/{quote(project_id)}/wiki/{quote(title, safe='')}.json",
+            f"/projects/{quote(project_id, safe='')}/wiki/{quote(title, safe='')}.json",
             json=payload,
         )
 
@@ -206,7 +247,7 @@ class RedmineClient:
         try:
             self._request(
                 "DELETE",
-                f"/projects/{quote(project_id)}/wiki/{quote(title, safe='')}.json",
+                f"/projects/{quote(project_id, safe='')}/wiki/{quote(title, safe='')}.json",
             )
         except RedmineNotFound:
             return
@@ -218,13 +259,17 @@ class RedmineClient:
         while True:
             data = self._request(
                 "GET",
-                f"/projects/{quote(project_id)}/versions.json?limit={limit}&offset={offset}",
+                f"/projects/{quote(project_id, safe='')}/versions.json?limit={limit}&offset={offset}",
             )
-            batch = data.get("versions", [])
+            if not isinstance(data, dict):
+                break
+            batch = data.get("versions") or []
+            if not batch:
+                break
             versions.extend(batch)
             total = data.get("total_count", len(versions))
-            offset += limit
-            if offset >= total:
+            offset += len(batch)
+            if offset >= int(total or 0):
                 break
         return versions
 
@@ -243,7 +288,7 @@ class RedmineClient:
                 "description": _limit_version_description(description),
             }
         }
-        data = self._request("POST", f"/projects/{quote(project_id)}/versions.json", json=payload)
+        data = self._request("POST", f"/projects/{quote(project_id, safe='')}/versions.json", json=payload)
         return data["version"]
 
     def update_version(self, version_id: int, **fields: Any) -> None:
@@ -252,7 +297,8 @@ class RedmineClient:
         self._request("PUT", f"/versions/{version_id}.json", json={"version": fields})
 
     def upload_file(self, filename: str, content: Any) -> str:
-        upload_url = f"{self.base_url}/uploads.json?filename={quote(filename)}"
+        upload_url = f"{self.base_url}/uploads.json?filename={quote(filename, safe='')}"
+        timeout = self._effective_timeout(self._file_timeout())
         try:
             if isinstance(content, Path):
                 with content.open("rb") as stream:
@@ -260,7 +306,7 @@ class RedmineClient:
                         upload_url,
                         data=stream,
                         headers={"Content-Type": "application/octet-stream"},
-                        timeout=self._file_timeout(),
+                        timeout=timeout,
                     )
             else:
                 if hasattr(content, "seek"):
@@ -269,7 +315,7 @@ class RedmineClient:
                     upload_url,
                     data=content,
                     headers={"Content-Type": "application/octet-stream"},
-                    timeout=self._file_timeout(),
+                    timeout=timeout,
                 )
                 if hasattr(content, "seek"):
                     content.seek(0)
@@ -284,17 +330,114 @@ class RedmineClient:
             raise RedmineError(f"上传失败 {filename}: Redmine 返回内容无法解析") from exc
         return token
 
-    def download_content_url(self, content_url: str) -> bytes:
-        url = content_url
-        if content_url.startswith("/"):
-            url = f"{self.base_url}{content_url}"
+    def _open_download_stream(self, content_url: str) -> Any:
+        current_url = self._validate_same_origin_url(content_url)
+        timeout = self._effective_timeout(self._file_timeout())
+        is_real_session = isinstance(self.session, requests.Session)
+        for _ in range(6):
+            try:
+                if is_real_session:
+                    resp = self.session.get(
+                        current_url,
+                        timeout=timeout,
+                        stream=True,
+                        allow_redirects=False,
+                    )
+                else:
+                    resp = self.session.get(current_url, timeout=timeout)
+            except requests.RequestException as exc:
+                raise RedmineError(f"下载附件失败: {exc}") from exc
+
+            if 300 <= resp.status_code < 400:
+                location = (getattr(resp, "headers", {}) or {}).get("Location") or (getattr(resp, "headers", {}) or {}).get("location")
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                if not location:
+                    raise RedmineError(f"下载附件失败: HTTP {resp.status_code} 缺少重定向地址")
+                current_url = self._validate_same_origin_url(urljoin(current_url, location))
+                continue
+
+            if resp.status_code >= 400:
+                detail = resp.text[:200]
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                raise RedmineError(f"下载附件失败: HTTP {resp.status_code} {detail}")
+            return resp
+        raise RedmineError("下载附件失败: 重定向次数过多")
+
+    def _iter_download_chunks(self, resp: Any) -> Iterator[bytes]:
+        iter_content = getattr(resp, "iter_content", None)
+        if callable(iter_content):
+            for chunk in iter_content(chunk_size=65536):
+                if chunk:
+                    yield chunk
+        else:
+            data = getattr(resp, "content", b"")
+            if data:
+                yield data
+
+    def download_content_url(self, content_url: str, max_bytes: Optional[int] = None) -> bytes:
+        resp = self._open_download_stream(content_url)
+        buf = bytearray()
         try:
-            resp = self.session.get(url, timeout=self._file_timeout())
+            for chunk in self._iter_download_chunks(resp):
+                if max_bytes is not None and len(buf) + len(chunk) > max_bytes:
+                    raise RedmineError(f"下载附件大小超过限制（最大 {max_bytes} 字节）")
+                buf.extend(chunk)
         except requests.RequestException as exc:
             raise RedmineError(f"下载附件失败: {exc}") from exc
-        if resp.status_code >= 400:
-            raise RedmineError(f"下载附件失败: HTTP {resp.status_code} {resp.text[:200]}")
-        return resp.content
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+        return bytes(buf)
+
+    def download_content_to_file(
+        self,
+        content_url: str,
+        dest_path: Path,
+        max_bytes: Optional[int] = None,
+    ) -> int:
+        resp = self._open_download_stream(content_url)
+        total = 0
+        try:
+            with Path(dest_path).open("wb") as handle:
+                for chunk in self._iter_download_chunks(resp):
+                    total += len(chunk)
+                    if max_bytes is not None and total > max_bytes:
+                        raise RedmineError(f"下载附件大小超过限制（最大 {max_bytes} 字节）")
+                    handle.write(chunk)
+        except Exception:
+            try:
+                Path(dest_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+        return total
+
+    def sha256_content_url(self, content_url: str, max_bytes: Optional[int] = None) -> str:
+        resp = self._open_download_stream(content_url)
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            for chunk in self._iter_download_chunks(resp):
+                total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise RedmineError(f"下载附件大小超过限制（最大 {max_bytes} 字节）")
+                digest.update(chunk)
+        except requests.RequestException as exc:
+            raise RedmineError(f"下载附件失败: {exc}") from exc
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+        return digest.hexdigest()
 
     def list_project_files(self, project_id: str) -> list[dict[str, Any]]:
         files: list[dict[str, Any]] = []
@@ -303,7 +446,7 @@ class RedmineClient:
         while True:
             data = self._request(
                 "GET",
-                f"/projects/{quote(project_id)}/files.json?limit={limit}&offset={offset}",
+                f"/projects/{quote(project_id, safe='')}/files.json?limit={limit}&offset={offset}",
             )
             if not isinstance(data, dict):
                 return files
@@ -325,28 +468,30 @@ class RedmineClient:
         version_id: int,
         filename: str,
         token: str,
+        description: str = "",
     ) -> dict[str, Any]:
-        payload = {
-            "file": {
-                "token": token,
-                "filename": filename,
-                "content_type": "application/octet-stream",
-                "version_id": version_id,
-            }
+        file_payload: dict[str, Any] = {
+            "token": token,
+            "filename": filename,
+            "content_type": "application/octet-stream",
+            "version_id": version_id,
         }
-        data = self._request("POST", f"/projects/{quote(project_id)}/files.json", json=payload)
+        if (description or "").strip():
+            file_payload["description"] = description.strip()
+        payload = {"file": file_payload}
+        data = self._request("POST", f"/projects/{quote(project_id, safe='')}/files.json", json=payload)
         return data.get("file", {}) if isinstance(data, dict) else {}
 
     def get_project(self, project_id: str, include: str = "") -> dict[str, Any]:
-        suffix = f"?include={quote(include)}" if include else ""
-        data = self._request("GET", f"/projects/{quote(project_id)}.json{suffix}")
+        suffix = f"?include={quote(include, safe='')}" if include else ""
+        data = self._request("GET", f"/projects/{quote(project_id, safe='')}.json{suffix}")
         if isinstance(data, dict) and isinstance(data.get("project"), dict):
             return data["project"]
         return data if isinstance(data, dict) else {}
 
     def list_memberships(self, project_id: str) -> list[dict[str, Any]]:
         return self._collect_pages(
-            f"/projects/{quote(project_id)}/memberships.json",
+            f"/projects/{quote(project_id, safe='')}/memberships.json",
             "memberships",
         )
 
@@ -366,7 +511,7 @@ class RedmineClient:
         while len(issues) < limit_cap:
             data = self._request(
                 "GET",
-                f"/issues.json?project_id={quote(project_id)}&status_id=*&limit={limit}&offset={offset}",
+                f"/issues.json?project_id={quote(project_id, safe='')}&status_id=*&limit={limit}&offset={offset}",
             )
             if not isinstance(data, dict):
                 break

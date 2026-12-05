@@ -6,10 +6,17 @@
 from __future__ import annotations
 
 import re
+import zipfile
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
+
+MAX_XLSX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+MAX_XLSX_ENTRIES = 1000
+MAX_SHEETS = 50
+MAX_SHEET_ROWS = 5000
+MAX_SHEET_COLS = 100
 
 
 class IssueSheetError(Exception):
@@ -130,17 +137,38 @@ def tracker_name_for_summary(summary: str) -> str:
     return "功能" if "建议" in (summary or "") else "错误"
 
 
+def _validate_xlsx_archive(content: bytes) -> None:
+    with zipfile.ZipFile(BytesIO(content)) as archive:
+        infos = archive.infolist()
+        if len(infos) > MAX_XLSX_ENTRIES:
+            raise IssueSheetError("表格压缩包条目过多，无法导入")
+        total_uncompressed = sum(max(0, info.file_size) for info in infos)
+        if total_uncompressed > MAX_XLSX_UNCOMPRESSED_BYTES:
+            raise IssueSheetError("表格解压后体积过大，无法导入")
+
+
 def _read_xlsx(content: bytes) -> list[tuple[str, list[list[str]]]]:
     from openpyxl import load_workbook
 
-    workbook = load_workbook(BytesIO(content), data_only=False, read_only=True)
+    _validate_xlsx_archive(content)
+    workbook = load_workbook(BytesIO(content), data_only=True, read_only=True)
     try:
+        if len(workbook.worksheets) > MAX_SHEETS:
+            raise IssueSheetError(f"工作表数量超过限制（最多 {MAX_SHEETS} 个）")
         sheets: list[tuple[str, list[list[str]]]] = []
         for worksheet in workbook.worksheets:
-            rows = [
-                [_cell_text(value) for value in row]
-                for row in worksheet.iter_rows(values_only=True)
-            ]
+            rows: list[list[str]] = []
+            for row_index, row in enumerate(
+                worksheet.iter_rows(values_only=True),
+                start=1,
+            ):
+                if row_index > MAX_SHEET_ROWS:
+                    raise IssueSheetError(f"工作表「{worksheet.title}」行数超过限制（最多 {MAX_SHEET_ROWS} 行）")
+                if len(row) > MAX_SHEET_COLS:
+                    if any(cell is not None for cell in row[MAX_SHEET_COLS:]):
+                        raise IssueSheetError(f"工作表「{worksheet.title}」列数超过限制（最多 {MAX_SHEET_COLS} 列）")
+                    row = row[:MAX_SHEET_COLS]
+                rows.append([_cell_text(value) for value in row])
             sheets.append((worksheet.title, rows))
         return sheets
     finally:
@@ -151,16 +179,25 @@ def _read_xls(content: bytes) -> list[tuple[str, list[list[str]]]]:
     import xlrd
 
     book = xlrd.open_workbook(file_contents=content)
+    if book.nsheets > MAX_SHEETS:
+        raise IssueSheetError(f"工作表数量超过限制（最多 {MAX_SHEETS} 个）")
     sheets: list[tuple[str, list[list[str]]]] = []
     for worksheet in book.sheets():
+        if worksheet.nrows > MAX_SHEET_ROWS:
+            raise IssueSheetError(f"工作表「{worksheet.name}」行数超过限制（最多 {MAX_SHEET_ROWS} 行）")
+        if worksheet.ncols > MAX_SHEET_COLS:
+            raise IssueSheetError(f"工作表「{worksheet.name}」列数超过限制（最多 {MAX_SHEET_COLS} 列）")
         rows: list[list[str]] = []
         for row_index in range(worksheet.nrows):
             values: list[str] = []
             for col_index in range(worksheet.ncols):
                 cell = worksheet.cell(row_index, col_index)
                 if cell.ctype == xlrd.XL_CELL_DATE:
-                    parsed = xlrd.xldate_as_datetime(cell.value, book.datemode)
-                    values.append(parsed.date().isoformat())
+                    try:
+                        parsed = xlrd.xldate_as_datetime(cell.value, book.datemode)
+                        values.append(parsed.date().isoformat())
+                    except (xlrd.xldate.XLDateError, ValueError):
+                        values.append(_cell_text(cell.value))
                 elif cell.ctype == xlrd.XL_CELL_NUMBER and float(cell.value).is_integer():
                     values.append(str(int(cell.value)))
                 else:

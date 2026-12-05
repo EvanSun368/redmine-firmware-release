@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -29,7 +32,7 @@ VERSION_HEADING_RE = re.compile(
 CHANGELOG_TITLE_RE = re.compile(r"(?im)^(?:#|h1\.)\s*Changelog\s+for\s+(?P<model>[^\r\n]+?)\s*$")
 SECTION_HEADING_RE = re.compile(r"(?m)^(?:#(?!#)|h1\.)\s*(?P<title>[^\r\n]+?)\s*$")
 NON_VERSION_HEADING_RE = re.compile(r"(?im)^(?:#{1,2}|h[12]\.)\s*(?!version\b)[^\r\n]+?\s*$")
-ATTACHMENT_RE = re.compile(r"attachment:([^\s;,，；]+)", re.I)
+ATTACHMENT_RE = re.compile(r'attachment:(?:"([^"\r\n]+)"|([^\s;,，；]+))', re.I)
 
 
 @dataclass
@@ -174,6 +177,7 @@ class LegacyChangelogMigrator:
             warnings.append(f"有 {len(unmatched_refs)} 个附件引用没有匹配到旧 Wiki 附件，执行时会跳过。")
         if duplicate_titles:
             warnings.append("存在重复目标 Release 页面，执行迁移前需要先处理冲突。")
+        self._append_shared_version_warnings(releases, warnings)
 
         if detail_mode == "inline":
             new_release_pages, existing_release_pages = self._inline_preview_counts(releases, single_list=single_list)
@@ -331,9 +335,14 @@ class LegacyChangelogMigrator:
         self._save_release_tool_config(categories, single_list=single_list, detail_mode=detail_mode)
         self._log("创建 Release_Notes 索引结构")
         self._create_release_structure(categories, single_list=single_list, detail_mode=detail_mode)
-        self._update_wiki_home_if_needed(releases)
-        self._log("读取 Redmine Version 列表")
+        self._log("读取 Redmine Version 列表与项目文件缓存")
         versions = {item.get("name", ""): item for item in self.client.list_versions(self.project_id)}
+        try:
+            files_by_version = self._load_project_files_cache()
+        except RedmineError as exc:
+            raise RedmineError(f"读取项目文件列表失败；{exc}") from exc
+        uploaded_meta: Dict[Tuple[int, str], Tuple[str, Optional[str]]] = {}
+        shared_versions = self._shared_version_names(releases)
         uploaded_files = 0
         created_versions = 0
         updated_pages = 0
@@ -357,36 +366,29 @@ class LegacyChangelogMigrator:
             else:
                 self._log(f"复用 Redmine Version：{release.version_name}")
 
+            version_id = int(version["id"])
+            existing_for_version = files_by_version.setdefault(version_id, {})
             linked_files: List[Dict[str, Optional[str]]] = []
-            try:
-                existing_for_version = self._project_files_by_name(int(version["id"]))
-            except RedmineError as exc:
-                raise RedmineError(f"读取版本文件列表失败：{release.version_name}；{exc}") from exc
             self._log(f"版本 {release.version_name} 已有项目文件 {len(existing_for_version)} 个，待处理附件 {len(release.attachments)} 个")
+            is_shared_version = release.version_name in shared_versions
             for att_idx, att in enumerate(release.attachments, 1):
                 if not att.attachment:
                     self._log(f"跳过未匹配附件 {att_idx}/{len(release.attachments)}：{att.filename}")
                     continue
-                existing = existing_for_version.get(att.filename.lower())
-                if existing:
-                    self._log(f"复用项目文件 {att_idx}/{len(release.attachments)}：{att.filename}")
-                    linked_files.append(self._linked_file(existing, att.filename))
-                    continue
-
-                content_url = att.attachment.get("content_url") or ""
-                try:
-                    self._log(f"下载旧 Wiki 附件 {att_idx}/{len(release.attachments)}：{att.filename}")
-                    content = self.client.download_content_url(content_url)
-                    self._log(f"上传附件到 Redmine 临时区：{att.filename}")
-                    token = self.client.upload_file(att.filename, content)
-                    self._log(f"创建项目文件：{att.filename}")
-                    file_obj = self.client.create_project_file(self.project_id, int(version["id"]), att.filename, token)
-                    if not self._project_file_url(file_obj, att.filename):
-                        file_obj = self._project_files_by_name(int(version["id"])).get(att.filename.lower(), file_obj)
-                except RedmineError as exc:
-                    raise RedmineError(f"迁移附件失败：版本 {release.version_name}，附件 {att.filename}；{exc}") from exc
-                linked_files.append(self._linked_file(file_obj, att.filename))
-                uploaded_files += 1
+                linked, uploaded = self._migrate_single_attachment(
+                    release=release,
+                    version_id=version_id,
+                    att=att,
+                    att_idx=att_idx,
+                    total_atts=len(release.attachments),
+                    existing_for_version=existing_for_version,
+                    files_by_version=files_by_version,
+                    uploaded_meta=uploaded_meta,
+                    is_shared_version=is_shared_version,
+                )
+                linked_files.append(linked)
+                if uploaded:
+                    uploaded_files += 1
 
             self._log(f"生成 Release Wiki 内容：{release.wiki_title}")
             form = ReleaseForm(
@@ -449,6 +451,7 @@ class LegacyChangelogMigrator:
             refreshed = IndexSync(self.client, self.project_id).refresh_all()
         except RedmineError as exc:
             raise RedmineError(f"Release 索引重建失败；{exc}") from exc
+        self._update_wiki_home_if_needed(releases)
         target_word = "处" if detail_mode == "inline" else "页"
         self._log(f"迁移完成：创建版本 {created_versions} 个，上传项目文件 {uploaded_files} 个，更新 Release Wiki {updated_pages} {target_word}")
         return {
@@ -528,6 +531,7 @@ class LegacyChangelogMigrator:
     def _discover_source_titles(self, warnings: List[str]) -> List[str]:
         titles = [item.get("title", "") for item in self._get_wiki_index() if item.get("title")]
         title_by_key = {title.lower(): title for title in titles}
+        entry_keys = {item.lower() for item in self.entry_pages}
         selected: List[str] = []
         selected_keys: set[str] = set()
         missing_entries: List[str] = []
@@ -535,6 +539,8 @@ class LegacyChangelogMigrator:
         def add_selected(title: str) -> None:
             canonical = title_by_key.get(title.lower(), title)
             key = canonical.lower()
+            if key.startswith("legacy_changelog") or canonical.startswith("Release_") or canonical == CONFIG_PAGE_TITLE:
+                return
             if key in selected_keys:
                 return
             selected_keys.add(key)
@@ -549,14 +555,17 @@ class LegacyChangelogMigrator:
                 add_selected(str(page.get("title") or entry))
             for link in re.findall(r"\[\[([^\]|]+)", page.get("text", "") or ""):
                 link_title = link.strip()
-                if link_title.lower() in title_by_key and link_title.lower() not in {item.lower() for item in self.entry_pages}:
+                if link_title.lower() in title_by_key and link_title.lower() not in entry_keys:
                     add_selected(link_title)
 
-        for title in titles:
-            if title.lower() in {item.lower() for item in self.entry_pages}:
-                continue
-            if self._model_from_title(title):
-                add_selected(title)
+        # Only fall back to scanning other project wiki pages when explicit entry_pages
+        # did not yield any versioned entry page or linked changelog pages.
+        if not selected:
+            for title in titles:
+                if title.lower() in entry_keys:
+                    continue
+                if self._model_from_title(title):
+                    add_selected(title)
         if not selected:
             warnings.extend(f"入口页不存在：{entry}" for entry in missing_entries)
         return selected
@@ -607,14 +616,14 @@ class LegacyChangelogMigrator:
         items: List[str] = []
         for raw in body.splitlines():
             line = raw.strip()
-            if not line or line.startswith("*") and "commit" in line.lower():
+            if not line:
                 continue
-            if "attachment:" in line.lower():
+            if re.match(r"^(?:[*#-]+|\d+[.、])?\s*(?:commit\s*:|attachment\s*:)", line, re.I):
                 continue
             if set(line) <= {"*", "-", "_"}:
                 continue
-            line = re.sub(r"^(?:[*#-]|\d+[.、])\s*", "", line).strip()
-            if line and not line.lower().startswith("commit:"):
+            line = re.sub(r"^(?:[*#]+|-|\d+[.、])\s*", "", line).strip()
+            if line and not re.match(r"^(?:commit\s*:|attachment\s*:)", line, re.I):
                 items.append(line)
         return items or ["历史版本迁移"]
 
@@ -622,7 +631,8 @@ class LegacyChangelogMigrator:
         result: List[str] = []
         seen = set()
         for match in ATTACHMENT_RE.finditer(body):
-            filename = match.group(1).strip()
+            quoted, unquoted = match.group(1), match.group(2)
+            filename = quoted.strip() if quoted is not None else unquoted.strip().rstrip(")]）】》。")
             key = filename.lower()
             if filename and key not in seen:
                 seen.add(key)
@@ -630,6 +640,8 @@ class LegacyChangelogMigrator:
         return result
 
     def _model_from_title(self, title: str) -> str:
+        if title.lower().startswith("legacy_changelog"):
+            return ""
         if title.startswith("Changelog_for_"):
             return self._clean_model(title[len("Changelog_for_"):])
         if title.startswith("Changelog_"):
@@ -731,6 +743,20 @@ class LegacyChangelogMigrator:
             version=(existing or {}).get("version"),
         )
 
+    def _yaml_scalar(self, value: str) -> str:
+        text = str(value or "")
+        if not text:
+            return '""'
+        needs_quote = (
+            any(ch in text for ch in (":", "#", '"', "'", "\n", "\r", "[", "]", "{", "}", ","))
+            or text[0] in (" ", "-", "?", "*", "&", "!", "|", ">", "%", "@", "`")
+            or text[-1] == " "
+        )
+        if needs_quote:
+            escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+            return f'"{escaped}"'
+        return text
+
     def _save_multi_list_config(self, categories: List[Dict[str, str]], detail_mode: str = "page") -> None:
         lines = [
             "# Release Tool Config",
@@ -749,7 +775,7 @@ class LegacyChangelogMigrator:
         lines.append("categories:")
         for category in categories:
             key = category["key"]
-            title = category["title"]
+            title = self._yaml_scalar(category["title"])
             list_page = f"Release_Notes_{key}"
             lines.extend(
                 [
@@ -772,7 +798,7 @@ class LegacyChangelogMigrator:
 
     def _create_release_structure(self, categories: List[Dict[str, str]], *, single_list: bool, detail_mode: str = "page") -> None:
         if single_list:
-            self._put_current_page(
+            self._ensure_page(
                 "Release_Notes",
                 self._single_list_placeholder(categories[0]["title"]),
                 "legacy changelog migration structure",
@@ -789,7 +815,7 @@ class LegacyChangelogMigrator:
         ]
         for category in categories:
             main_lines.append(f"- [[Release_Notes_{category['key']}|{category['title']}]]")
-        self._put_current_page(
+        self._ensure_page(
             "Release_Notes",
             "\n".join(main_lines).rstrip() + "\n",
             "legacy changelog migration structure",
@@ -798,7 +824,7 @@ class LegacyChangelogMigrator:
             key = category["key"]
             title = category["title"]
             hub = f"Release_Notes_{key}"
-            self._put_current_page(
+            self._ensure_page(
                 hub,
                 (
                     f"# {title}\n\n"
@@ -808,6 +834,26 @@ class LegacyChangelogMigrator:
                 "legacy changelog migration structure",
                 parent_title="Release_Notes",
             )
+
+    def _ensure_page(
+        self,
+        title: str,
+        text: str,
+        comment: str,
+        *,
+        parent_title: str | None = None,
+    ) -> None:
+        current = self.client.get_wiki_page(self.project_id, title)
+        if current:
+            return
+        self.client.put_wiki_page(
+            self.project_id,
+            title,
+            text,
+            comment,
+            parent_title=parent_title,
+            version=None,
+        )
 
     def _legacy_inline_container(self, release: LegacyRelease, *, single_list: bool) -> str:
         return "Release_Notes" if single_list else f"Release_Notes_{release.model}"
@@ -822,36 +868,210 @@ class LegacyChangelogMigrator:
         )
 
     def _update_wiki_home_if_needed(self, releases: List[LegacyRelease]) -> None:
-        source_titles = sorted({release.source_page for release in releases})
-        for title in source_titles:
-            if title.startswith("Release_") or title == CONFIG_PAGE_TITLE:
-                continue
-            page = self._get_page(title, include_attachments=True)
-            if not page or not self._page_has_versions(page.get("text", "") or ""):
-                continue
-            legacy_title = self._legacy_backup_title(title)
-            legacy_page = self._get_page(legacy_title)
-            if not legacy_page:
-                self.client.put_wiki_page(
-                    self.project_id,
-                    legacy_title,
-                    page.get("text", "") or "",
-                    "legacy changelog backup",
-                    version=None,
-                )
-                self._log(f"已备份旧 Wiki 页面 {title} 到 {legacy_title}")
-            self.client.put_wiki_page(
-                self.project_id,
-                title,
-                (
-                    "{{include(Release_Notes)}}\n\n"
-                    "## Legacy Changelog\n\n"
-                    f"The original Changelog content is preserved at [[{legacy_title}]].\n"
-                ),
-                "legacy changelog migration home",
-                version=page.get("version"),
+        # Keep legacy Changelog_* source pages intact; only switch Wiki start page
+        # to Release_Notes after all versions, attachments, and index sync succeed.
+        main_page = self.client.get_wiki_page(self.project_id, "Release_Notes")
+        if not main_page:
+            return
+        self.client.put_wiki_page(
+            self.project_id,
+            "Release_Notes",
+            main_page.get("text", "") or "",
+            "set release notes as wiki start page",
+            is_start_page=True,
+            version=main_page.get("version"),
+        )
+        self._log("已保留旧 Changelog 页面，并将 Wiki 默认页切换为 Release_Notes")
+
+    def _append_shared_version_warnings(self, releases: List[LegacyRelease], warnings: List[str]) -> None:
+        models_by_version: Dict[str, List[str]] = {}
+        releases_by_version: Dict[str, List[LegacyRelease]] = {}
+        for release in releases:
+            releases_by_version.setdefault(release.version_name, []).append(release)
+            models = models_by_version.setdefault(release.version_name, [])
+            if release.model not in models:
+                models.append(release.model)
+
+        shared_models = {ver: models for ver, models in models_by_version.items() if len(models) > 1}
+        if shared_models:
+            summary = ", ".join(f"{ver} ({'/'.join(models)})" for ver, models in sorted(shared_models.items()))
+            warnings.append(
+                f"以下版本号被多个型号共享：{summary}。迁移时将复用同一 Redmine Version；"
+                "若存在同名但内容不同的附件，系统会自动按型号前缀区分文件名以避免串用。"
             )
-            self._log(f"已将旧入口页面 {title} 切换为新的 Release_Notes 入口")
+
+        att_collisions: List[str] = []
+        for ver, group in sorted(releases_by_version.items()):
+            if len(group) <= 1:
+                continue
+            by_name: Dict[str, List[LegacyRelease]] = {}
+            for release in group:
+                for att in release.attachments:
+                    by_name.setdefault(att.filename.lower(), []).append(release)
+            for filename_lower, owners in sorted(by_name.items()):
+                if len(owners) > 1:
+                    att_collisions.append(f"{ver}/{filename_lower}")
+        if att_collisions:
+            warnings.append(
+                f"检测到同版本号下存在同名附件引用（{', '.join(att_collisions[:5])}），"
+                "执行时会校验内容并在不同固件间自动加前缀隔离。"
+            )
+
+    def _shared_version_names(self, releases: List[LegacyRelease]) -> set[str]:
+        counts = Counter(release.version_name for release in releases)
+        return {ver for ver, count in counts.items() if count > 1}
+
+    def _load_project_files_cache(self) -> Dict[int, Dict[str, Dict[str, Any]]]:
+        cache: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        for item in self.client.list_project_files(self.project_id):
+            filename = item.get("filename") or ""
+            version_id = int((item.get("version") or {}).get("id") or 0)
+            if filename and version_id:
+                cache.setdefault(version_id, {}).setdefault(filename.lower(), item)
+        return cache
+
+    def _remote_file_sha256(self, file_obj: Dict[str, Any]) -> Optional[str]:
+        content_url = file_obj.get("content_url") or ""
+        if not content_url:
+            return None
+        sha_fn = getattr(self.client, "sha256_content_url", None)
+        if callable(sha_fn):
+            try:
+                return sha_fn(content_url)
+            except RedmineError:
+                return None
+        dl_fn = getattr(self.client, "download_content_url", None)
+        if callable(dl_fn):
+            try:
+                return hashlib.sha256(dl_fn(content_url)).hexdigest()
+            except RedmineError:
+                return None
+        return None
+
+    def _download_attachment_to_temp(self, content_url: str) -> Tuple[Path | bytes, str, Optional[Path]]:
+        stream_fn = getattr(self.client, "download_content_to_file", None)
+        if callable(stream_fn):
+            tmp = tempfile.NamedTemporaryFile(prefix="redmine-migrate-", delete=False)
+            tmp_path = Path(tmp.name)
+            tmp.close()
+            try:
+                stream_fn(content_url, tmp_path)
+                digest = hashlib.sha256()
+                with tmp_path.open("rb") as handle:
+                    while True:
+                        chunk = handle.read(65536)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                return tmp_path, digest.hexdigest(), tmp_path
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        content = self.client.download_content_url(content_url)
+        return content, hashlib.sha256(content).hexdigest(), None
+
+    def _disambiguated_filename(self, release: LegacyRelease, filename: str, existing_for_version: Dict[str, Dict[str, Any]]) -> str:
+        prefix = self._clean_model(release.model) or "model"
+        candidate = f"{prefix}_{filename}"
+        if candidate.lower() not in existing_for_version:
+            return candidate
+        date_key = release.date.replace("-", "")
+        dated = f"{prefix}_{date_key}_{filename}" if date_key else candidate
+        if dated.lower() not in existing_for_version:
+            return dated
+        idx = 2
+        while f"{prefix}_{idx}_{filename}".lower() in existing_for_version:
+            idx += 1
+        return f"{prefix}_{idx}_{filename}"
+
+    def _migrate_single_attachment(
+        self,
+        *,
+        release: LegacyRelease,
+        version_id: int,
+        att: LegacyAttachmentRef,
+        att_idx: int,
+        total_atts: int,
+        existing_for_version: Dict[str, Dict[str, Any]],
+        files_by_version: Dict[int, Dict[str, Dict[str, Any]]],
+        uploaded_meta: Dict[Tuple[int, str], Tuple[str, Optional[str]]],
+        is_shared_version: bool,
+    ) -> Tuple[Dict[str, Optional[str]], bool]:
+        assert att.attachment is not None
+        target_filename = att.filename
+        existing = existing_for_version.get(target_filename.lower())
+        content_url = att.attachment.get("content_url") or ""
+        downloaded_payload: Path | bytes | None = None
+        downloaded_sha: Optional[str] = None
+        temp_path: Optional[Path] = None
+
+        try:
+            if existing:
+                meta = uploaded_meta.get((version_id, target_filename.lower()))
+                other_model_owner = meta is not None and meta[0] != release.model
+                existing_digest = str(existing.get("digest") or "").strip().lower()
+                source_digest = str(att.attachment.get("digest") or "").strip().lower()
+                can_reuse = False
+
+                if existing_digest and source_digest:
+                    can_reuse = existing_digest == source_digest
+                elif not other_model_owner and not is_shared_version:
+                    can_reuse = True
+                else:
+                    self._log(f"校验共享版本同名附件 {att_idx}/{total_atts}：{att.filename}")
+                    downloaded_payload, downloaded_sha, temp_path = self._download_attachment_to_temp(content_url)
+                    existing_sha = meta[1] if meta else self._remote_file_sha256(existing)
+                    can_reuse = bool(existing_sha and existing_sha == downloaded_sha)
+
+                if can_reuse:
+                    self._log(f"复用项目文件 {att_idx}/{total_atts}：{target_filename}")
+                    return self._linked_file(existing, target_filename), False
+
+                # Collision with different binary under shared version: disambiguate filename.
+                prefixed = f"{self._clean_model(release.model) or 'model'}_{att.filename}"
+                prefixed_existing = existing_for_version.get(prefixed.lower())
+                if prefixed_existing:
+                    prefixed_digest = str(prefixed_existing.get("digest") or "").strip().lower()
+                    if prefixed_digest and source_digest and prefixed_digest == source_digest:
+                        self._log(f"复用隔离项目文件 {att_idx}/{total_atts}：{prefixed}")
+                        return self._linked_file(prefixed_existing, prefixed), False
+                    if downloaded_sha is not None:
+                        prefixed_meta = uploaded_meta.get((version_id, prefixed.lower()))
+                        prefixed_sha = prefixed_meta[1] if prefixed_meta else self._remote_file_sha256(prefixed_existing)
+                        if prefixed_sha and prefixed_sha == downloaded_sha:
+                            self._log(f"复用隔离项目文件 {att_idx}/{total_atts}：{prefixed}")
+                            return self._linked_file(prefixed_existing, prefixed), False
+                target_filename = self._disambiguated_filename(release, att.filename, existing_for_version)
+                self._log(f"检测到同名附件冲突，改名上传：{att.filename} -> {target_filename}")
+
+            if downloaded_payload is None:
+                self._log(f"下载旧 Wiki 附件 {att_idx}/{total_atts}：{att.filename}")
+                downloaded_payload, downloaded_sha, temp_path = self._download_attachment_to_temp(content_url)
+
+            self._log(f"上传附件到 Redmine 临时区：{target_filename}")
+            token = self.client.upload_file(target_filename, downloaded_payload)
+            self._log(f"创建项目文件：{target_filename}")
+            file_obj = self.client.create_project_file(self.project_id, version_id, target_filename, token)
+            if not self._project_file_url(file_obj, target_filename):
+                refreshed_cache = self._load_project_files_cache()
+                files_by_version.clear()
+                files_by_version.update(refreshed_cache)
+                existing_for_version = files_by_version.setdefault(version_id, {})
+                file_obj = existing_for_version.get(target_filename.lower(), file_obj)
+            existing_for_version[target_filename.lower()] = file_obj
+            uploaded_meta[(version_id, target_filename.lower())] = (release.model, downloaded_sha)
+            return self._linked_file(file_obj, target_filename), True
+        except RedmineError as exc:
+            raise RedmineError(f"迁移附件失败：版本 {release.version_name}，附件 {att.filename}；{exc}") from exc
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _put_current_page(
         self,

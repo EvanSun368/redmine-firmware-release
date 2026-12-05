@@ -408,17 +408,47 @@ class IndexSync:
             self._wiki_index = self.client.get_wiki_index(self.project_id)
         return {p.get("title", "") for p in self._wiki_index if p.get("title")}
 
-    def _release_titles(self) -> list[str]:
+    def _custom_release_prefix_re(self, profile: WikiProfile | None) -> re.Pattern[str] | None:
+        prefix = (getattr(profile, "release_page_prefix", "") or "").strip() if profile else ""
+        if not prefix:
+            return None
+        sentinel = "__RELEASE_TOOL_PLACEHOLDER__"
+        expanded = (
+            prefix.replace("{category}", sentinel)
+            .replace("{model}", sentinel)
+            .replace("{project}", sentinel)
+        )
+        pattern = re.escape(expanded).replace(re.escape(sentinel), r"[A-Za-z0-9_+-]+")
+        return re.compile(rf"^{pattern}.+", re.I)
+
+    def _release_titles(self, profile: WikiProfile | None = None) -> list[str]:
         pages = self._wiki_index if self._wiki_index is not None else self.client.get_wiki_index(self.project_id)
         if self._wiki_index is None:
             self._wiki_index = pages
-        return [p["title"] for p in pages if RELEASE_PAGE_RE.match(p.get("title", ""))]
+        custom_re = self._custom_release_prefix_re(profile)
+        excluded: set[str] = {CONFIG_PAGE_TITLE}
+        if profile:
+            if profile.main_page:
+                excluded.add(profile.main_page)
+            for category in profile.categories:
+                if category.hub:
+                    excluded.add(category.hub)
+                if category.list_page:
+                    excluded.add(category.list_page)
+        result: list[str] = []
+        for p in pages:
+            title = p.get("title", "")
+            if not title or title in excluded:
+                continue
+            if RELEASE_PAGE_RE.match(title) or (custom_re is not None and custom_re.match(title)):
+                result.append(title)
+        return result
 
     def _build_items(self, profile: WikiProfile) -> list[dict[str, Any]]:
         if self._is_inline_profile(profile):
             return self._build_inline_items(profile)
         items = []
-        for title in self._release_titles():
+        for title in self._release_titles(profile):
             page = self._get_page(title)
             if not page:
                 continue
@@ -633,11 +663,12 @@ class IndexSync:
 
     def _replace_generated_region(self, text: str, generated: str, section_title: str) -> str:
         managed = f"{SYNC_BEGIN}\n{generated.rstrip()}\n{SYNC_END}"
-        if SYNC_BEGIN in text and SYNC_END in text:
+        if SYNC_BEGIN in text and SYNC_END in text and text.index(SYNC_BEGIN) < text.index(SYNC_END):
             return re.sub(
                 rf"{re.escape(SYNC_BEGIN)}.*?{re.escape(SYNC_END)}",
-                managed,
+                lambda _: managed,
                 text,
+                count=1,
                 flags=re.S,
             )
 
@@ -766,11 +797,12 @@ class IndexSync:
 
     def _replace_main_generated_region(self, text: str, generated: str) -> str:
         managed = f"{SYNC_BEGIN}\n{generated.rstrip()}\n{SYNC_END}"
-        if SYNC_BEGIN in text and SYNC_END in text:
+        if SYNC_BEGIN in text and SYNC_END in text and text.index(SYNC_BEGIN) < text.index(SYNC_END):
             return re.sub(
                 rf"{re.escape(SYNC_BEGIN)}.*?{re.escape(SYNC_END)}",
-                managed,
+                lambda _: managed,
                 text,
+                count=1,
                 flags=re.S,
             )
 

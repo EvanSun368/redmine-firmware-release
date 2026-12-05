@@ -28,15 +28,16 @@ def _split_changelog(changelog: str) -> List[str]:
 
 
 def _read_preview_files(files: Optional[List[UploadFile]]) -> List[Dict[str, Any]]:
-    result: List[Dict[str, Any]] = []
     rows: List[Tuple[str, str, AttachmentContent]] = []
     for upload in files or []:
         if upload.filename:
             upload.file.seek(0)
             rows.append((upload.filename, "", upload.file))
-            result.append({"filename": upload.filename, "size": content_size(upload.file), "sha256": sha256_hex(upload.file)})
     validate_attachment_batch(rows)
-    return result
+    return [
+        {"filename": filename, "size": content_size(content), "sha256": sha256_hex(content)}
+        for filename, _description, content in rows
+    ]
 
 
 def _read_mail_files(files: Optional[List[UploadFile]]) -> List[Tuple[str, str, AttachmentContent]]:
@@ -90,67 +91,49 @@ def _record_resend_failure(
     )
 
 
-def _build_preview_lines(preview: Dict[str, Any]) -> List[str]:
-    lines = [
-        f"操作：{preview['action']}",
-        f"项目：{preview['project_id']}",
-        f"版本：{preview['version_name']}",
-        f"日期：{preview['release_date']}",
-        f"Wiki 页面：{preview['wiki_title']}",
-        f"Redmine Version：{preview['version_plan']}",
-        f"附件策略：{preview['attachment_plan']}",
-    ]
-    if preview["files"]:
-        lines.append("新附件：")
-        for item in preview["files"]:
-            lines.append(f"- {item['filename']} ({_size_text(item['size'])})")
-            lines.append(f"  SHA256: {item['sha256']}")
-    else:
-        lines.append("新附件：无")
-    if preview["notice_enabled"]:
-        lines.append(
-            f"邮件：{preview['mail_scope_label']}，收件人 {preview['mail_to_count']} 个，抄送 {preview['mail_cc_count']} 个"
-        )
-    else:
-        lines.append("邮件：不发送")
-    if preview["warnings"]:
-        lines.append("注意：")
-        lines.extend(f"- {item}" for item in preview["warnings"])
-    return lines
-
-
 def register_release_ops_routes(app: FastAPI) -> None:
     if getattr(app.state, "release_ops_routes_registered", False):
         return
     app.state.release_ops_routes_registered = True
 
-    @app.post("/api/releases/preview")
-    async def api_preview_release(
-        project_id: str = Form(...),
-        version_name: str = Form(...),
-        release_date: str = Form(...),
-        commit: str = Form(...),
-        product_line: str = Form(""),
-        changelog: str = Form(...),
-        replace_attachments: bool = Form(False),
-        edit_title: str = Form(""),
-        notice_enabled: bool = Form(False),
-        mail_scope: str = Form("internal"),
-        mail_to: str = Form(""),
-        mail_cc: str = Form(""),
-        mail_subject: str = Form(""),
-        mail_body: str = Form(""),
-        send_type: str = Form("manual"),
-        files: List[UploadFile] = File(default=[]),
-        session: Dict[str, Any] = Depends(_current_session),
-        client: RedmineClient = Depends(_current_client),
-    ) -> Dict[str, Any]:
+    async def _build_release_plan(
+        *,
+        project_id: str,
+        version_name: str,
+        release_date: str,
+        commit: str,
+        product_line: str,
+        changelog: str,
+        replace_attachments: bool,
+        edit_title: str,
+        notice_enabled: bool,
+        mail_scope: str,
+        mail_to: str,
+        mail_cc: str,
+        mail_subject: str,
+        mail_body: str,
+        files: List[UploadFile],
+        session: Dict[str, Any],
+        client: RedmineClient,
+        log_preflight: bool,
+        error_prefix: str,
+        include_summary: bool,
+    ) -> Any:
         require_project_access(session, project_id)
         logs: List[str] = []
         items = _split_changelog(changelog)
         try:
-            validate_release_preflight(project_id, version_name, release_date, commit, items)
-            logs.append("基础字段预检查通过")
+            validate_release_preflight(
+                project_id,
+                version_name,
+                release_date,
+                commit,
+                items,
+                product_line=product_line,
+                filenames=[upload.filename for upload in (files or []) if upload.filename],
+            )
+            if log_preflight:
+                logs.append("基础字段预检查通过")
             if notice_enabled:
                 notice_scope, notice_to_addrs, notice_cc_addrs = _validate_notice_preflight(
                     session, mail_scope, mail_to, mail_cc, mail_subject, mail_body
@@ -161,68 +144,6 @@ def register_release_ops_routes(app: FastAPI) -> None:
                 notice_cc_addrs = []
                 mail_scope_label = ""
 
-            preview_files = await run_in_threadpool(_read_preview_files, files)
-            form = ReleaseForm(
-                project_id=project_id,
-                proj_tag=proj_tag_from_project(project_id, edit_title or None),
-                version_name=version_name.strip(),
-                release_date=release_date.strip(),
-                commit=commit.strip(),
-                product_line=product_line.strip(),
-                changelog_items=items,
-                files=[(item["filename"], "", b"x") for item in preview_files],
-                wiki_title=edit_title or None,
-                replace_attachments=bool(replace_attachments),
-            )
-            preview = await run_in_threadpool(
-                ReleasePlanner(client).build_plan,
-                form,
-                new_files=preview_files,
-                notice_enabled=notice_enabled,
-                mail_scope_label=mail_scope_label,
-                mail_to_count=len(notice_to_addrs),
-                mail_cc_count=len(notice_cc_addrs),
-                logs=logs,
-            )
-            return {**preview, "logs": logs, "summary": "\n".join(preview["summary_lines"])}
-        except (ValueError, EmailSendError, RedmineError) as exc:
-            logs.append(f"预览失败：{exc}")
-            return JSONResponse(status_code=400, content={"detail": str(exc), "logs": logs})
-
-    @app.post("/api/releases/plan")
-    async def api_plan_release(
-        project_id: str = Form(...),
-        version_name: str = Form(...),
-        release_date: str = Form(...),
-        commit: str = Form(...),
-        product_line: str = Form(""),
-        changelog: str = Form(...),
-        replace_attachments: bool = Form(False),
-        edit_title: str = Form(""),
-        notice_enabled: bool = Form(False),
-        mail_scope: str = Form("internal"),
-        mail_to: str = Form(""),
-        mail_cc: str = Form(""),
-        mail_subject: str = Form(""),
-        mail_body: str = Form(""),
-        files: List[UploadFile] = File(default=[]),
-        session: Dict[str, Any] = Depends(_current_session),
-        client: RedmineClient = Depends(_current_client),
-    ) -> Dict[str, Any]:
-        require_project_access(session, project_id)
-        logs: List[str] = []
-        items = _split_changelog(changelog)
-        try:
-            validate_release_preflight(project_id, version_name, release_date, commit, items)
-            if notice_enabled:
-                notice_scope, notice_to_addrs, notice_cc_addrs = _validate_notice_preflight(
-                    session, mail_scope, mail_to, mail_cc, mail_subject, mail_body
-                )
-                mail_scope_label = _mail_scope_label(notice_scope)
-            else:
-                notice_to_addrs = []
-                notice_cc_addrs = []
-                mail_scope_label = ""
             preview_files = await run_in_threadpool(_read_preview_files, files)
             form = ReleaseForm(
                 project_id=project_id,
@@ -246,10 +167,100 @@ def register_release_ops_routes(app: FastAPI) -> None:
                 mail_cc_count=len(notice_cc_addrs),
                 logs=logs,
             )
-            return {**plan, "logs": logs}
+            response = {**plan, "logs": logs}
+            if include_summary:
+                response["summary"] = "\n".join(plan["summary_lines"])
+            return response
         except (ValueError, EmailSendError, RedmineError) as exc:
-            logs.append(f"计划生成失败：{exc}")
+            logs.append(f"{error_prefix}：{exc}")
             return JSONResponse(status_code=400, content={"detail": str(exc), "logs": logs})
+
+    @app.post("/api/releases/preview")
+    async def api_preview_release(
+        project_id: str = Form(...),
+        version_name: str = Form(...),
+        release_date: str = Form(...),
+        commit: str = Form(...),
+        product_line: str = Form(""),
+        changelog: str = Form(...),
+        replace_attachments: bool = Form(False),
+        edit_title: str = Form(""),
+        notice_enabled: bool = Form(False),
+        mail_scope: str = Form("internal"),
+        mail_to: str = Form(""),
+        mail_cc: str = Form(""),
+        mail_subject: str = Form(""),
+        mail_body: str = Form(""),
+        send_type: str = Form("manual"),
+        files: List[UploadFile] = File(default=[]),
+        session: Dict[str, Any] = Depends(_current_session),
+        client: RedmineClient = Depends(_current_client),
+    ) -> Dict[str, Any]:
+        return await _build_release_plan(
+            project_id=project_id,
+            version_name=version_name,
+            release_date=release_date,
+            commit=commit,
+            product_line=product_line,
+            changelog=changelog,
+            replace_attachments=replace_attachments,
+            edit_title=edit_title,
+            notice_enabled=notice_enabled,
+            mail_scope=mail_scope,
+            mail_to=mail_to,
+            mail_cc=mail_cc,
+            mail_subject=mail_subject,
+            mail_body=mail_body,
+            files=files,
+            session=session,
+            client=client,
+            log_preflight=True,
+            error_prefix="预览失败",
+            include_summary=True,
+        )
+
+    @app.post("/api/releases/plan")
+    async def api_plan_release(
+        project_id: str = Form(...),
+        version_name: str = Form(...),
+        release_date: str = Form(...),
+        commit: str = Form(...),
+        product_line: str = Form(""),
+        changelog: str = Form(...),
+        replace_attachments: bool = Form(False),
+        edit_title: str = Form(""),
+        notice_enabled: bool = Form(False),
+        mail_scope: str = Form("internal"),
+        mail_to: str = Form(""),
+        mail_cc: str = Form(""),
+        mail_subject: str = Form(""),
+        mail_body: str = Form(""),
+        files: List[UploadFile] = File(default=[]),
+        session: Dict[str, Any] = Depends(_current_session),
+        client: RedmineClient = Depends(_current_client),
+    ) -> Dict[str, Any]:
+        return await _build_release_plan(
+            project_id=project_id,
+            version_name=version_name,
+            release_date=release_date,
+            commit=commit,
+            product_line=product_line,
+            changelog=changelog,
+            replace_attachments=replace_attachments,
+            edit_title=edit_title,
+            notice_enabled=notice_enabled,
+            mail_scope=mail_scope,
+            mail_to=mail_to,
+            mail_cc=mail_cc,
+            mail_subject=mail_subject,
+            mail_body=mail_body,
+            files=files,
+            session=session,
+            client=client,
+            log_preflight=False,
+            error_prefix="计划生成失败",
+            include_summary=False,
+        )
 
     @app.post("/api/releases/notice/send")
     async def api_send_release_notice(
@@ -315,6 +326,6 @@ def register_release_ops_routes(app: FastAPI) -> None:
             )
             logs.append(message)
             return {"ok": True, "message": message, "logs": logs}
-        except EmailSendError as exc:
+        except (EmailSendError, RedmineError) as exc:
             logs.append(f"邮件发送失败：{exc}")
             return JSONResponse(status_code=400, content={"detail": str(exc), "logs": logs})

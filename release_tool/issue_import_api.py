@@ -45,14 +45,16 @@ def register_issue_import_routes(app: FastAPI) -> None:
         client: RedmineClient = Depends(_current_client),
     ) -> Dict[str, Any]:
         _require_issue_import_admin(session)
+        normalized_project_id = _validate_project_id(project_id)
+        normalized_year = _validate_year(year)
         filename, content = _read_sheet(file)
         try:
             return preview_issue_sheet(
                 client,
                 filename=filename,
                 content=content,
-                project_id=project_id.strip(),
-                year=year or None,
+                project_id=normalized_project_id,
+                year=normalized_year,
             )
         except IssueSheetError as exc:
             raise _json_error(str(exc)) from exc
@@ -71,6 +73,8 @@ def register_issue_import_routes(app: FastAPI) -> None:
         client: RedmineClient = Depends(_current_client),
     ) -> Dict[str, Any]:
         _require_issue_import_admin(session)
+        normalized_project_id = _validate_project_id(project_id)
+        normalized_year = _validate_year(year)
         filename, content = _read_sheet(file)
         try:
             row_keys = json.loads(row_keys_json or "[]")
@@ -83,11 +87,11 @@ def register_issue_import_routes(app: FastAPI) -> None:
                 client,
                 filename=filename,
                 content=content,
-                project_id=project_id.strip(),
+                project_id=normalized_project_id,
                 assigned_to_id=assigned_to_id,
                 version_id=version_id,
                 row_keys=row_keys,
-                year=year or None,
+                year=normalized_year,
             )
         except IssueSheetError as exc:
             raise _json_error(str(exc)) from exc
@@ -97,7 +101,7 @@ def register_issue_import_routes(app: FastAPI) -> None:
             actor=str(session.get("user_login") or ""),
             action="issue_import",
             target_type="project",
-            target_id=project_id.strip(),
+            target_id=normalized_project_id,
             details={
                 "filename": filename,
                 "version_id": version_id,
@@ -115,11 +119,26 @@ def _require_issue_import_admin(session: Dict[str, Any]) -> None:
         raise _json_error("只有 Redmine 管理员可以导入问题", 403)
 
 
+def _validate_project_id(project_id: str) -> str:
+    normalized = (project_id or "").strip()
+    if not normalized:
+        raise _json_error("请选择项目")
+    return normalized
+
+
+def _validate_year(year: int) -> int | None:
+    if not year:
+        return None
+    if year < 1970 or year > 2100:
+        raise _json_error("年份须在 1970 至 2100 之间")
+    return year
+
+
 def _read_sheet(file: UploadFile) -> tuple[str, bytes]:
     filename = (file.filename or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
     if not filename.lower().endswith((".xls", ".xlsx")):
         raise _json_error("只支持 .xls 或 .xlsx 问题表")
-    content = file.file.read()
+    content = file.file.read(MAX_SHEET_BYTES + 1)
     if not content:
         raise _json_error("上传的表格是空文件")
     if len(content) > MAX_SHEET_BYTES:

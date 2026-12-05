@@ -187,9 +187,11 @@ const loadingExternalContacts = ref(false)
 const revealingPasswords = ref(false)
 const passwordRevealVisible = ref(false)
 const revealCredential = ref('')
+type EditableTemplate = { name: string; emails: string[]; contacts_cc: ContactPersonConfig[] }
 const internalPeople = ref<ContactPersonConfig[]>([])
 const externalPeople = ref<ContactPersonConfig[]>([])
-const externalTemplates = ref<Array<{ name: string; emails: string[] }>>([])
+const externalTemplates = ref<EditableTemplate[]>([])
+let externalContactsReqId = 0
 type MailScope = 'internal' | 'external'
 const contactScope = ref<MailScope>(props.session.is_admin ? 'internal' : 'external')
 const contactSearch = ref('')
@@ -207,8 +209,22 @@ function cleanPeople(items: ContactPersonConfig[]): ContactPersonConfig[] { cons
 function emailToPerson(email: string): ContactPersonConfig { return externalPeople.value.find((item) => item.email.trim().toLowerCase() === email.trim().toLowerCase()) || { name: nameFromEmail(email), email } }
 function personIndex(list: ContactPersonConfig[], email: string): number { const key = email.trim().toLowerCase(); return list.findIndex((item) => item.email.trim().toLowerCase() === key) }
 function currentPeople(): ContactPersonConfig[] { return contactScope.value === 'internal' ? internalPeople.value : externalPeople.value }
-function editableExternalTemplates(items: ContactTemplateConfig[]) { return (items || []).map((item) => ({ name: item.name, emails: item.contacts_to.map((contact) => contact.email) })) }
-function saveableExternalTemplates(): ContactTemplateConfig[] { return externalTemplates.value.map((item) => ({ name: item.name.trim(), contacts_to: item.emails.map(emailToPerson), contacts_cc: [] })).filter((item) => item.name) }
+function editableExternalTemplates(items: ContactTemplateConfig[]): EditableTemplate[] {
+  return (items || []).map((item) => ({
+    name: item.name,
+    emails: (item.contacts_to || []).map((contact) => contact.email),
+    contacts_cc: [...(item.contacts_cc || [])],
+  }))
+}
+function saveableExternalTemplates(): ContactTemplateConfig[] {
+  return externalTemplates.value
+    .map((item) => ({
+      name: item.name.trim(),
+      contacts_to: item.emails.map(emailToPerson),
+      contacts_cc: item.contacts_cc || [],
+    }))
+    .filter((item) => item.name)
+}
 const externalContactOptions = computed(() => cleanPeople(externalPeople.value).map((item) => ({ ...item, label: `${item.name || nameFromEmail(item.email)} <${item.email}>` })))
 const activePeople = computed(() => contactScope.value === 'internal' ? internalPeople.value : externalPeople.value)
 const filteredContacts = computed(() => {
@@ -253,6 +269,7 @@ function openContactDialog(value?: unknown) {
 }
 
 async function saveContactDraft() {
+  if (savingAdmin.value || savingUser.value) return
   const email = contactDraft.value.email.trim()
   if (!email || !email.includes('@')) return ElMessage.warning('请填写有效的联系人邮箱')
   const list = activePeople.value
@@ -295,28 +312,31 @@ async function removeContact(value: unknown) {
 }
 
 function openTemplateDialog(value?: unknown) {
-  const item = value as { name: string; emails: string[] } | undefined
+  const item = value as EditableTemplate | undefined
   editingTemplateIndex.value = item ? externalTemplates.value.indexOf(item) : -1
   templateDraft.value = item ? { name: item.name, emails: [...item.emails] } : { name: '', emails: [] }
   templateDialogVisible.value = true
 }
 
 async function saveTemplateDraft() {
+  if (savingUser.value || savingAdmin.value) return
   const name = templateDraft.value.name.trim()
   if (!name) return ElMessage.warning('请填写联系人组名称')
   if (!templateDraft.value.emails.length) return ElMessage.warning('请至少选择一个联系人')
   const duplicate = externalTemplates.value.some((item, index) => index !== editingTemplateIndex.value && item.name.trim().toLowerCase() === name.toLowerCase())
   if (duplicate) return ElMessage.warning('联系人组名称已存在')
-  const next = { name, emails: [...templateDraft.value.emails] }
+  const existingCc = editingTemplateIndex.value >= 0 ? [...(externalTemplates.value[editingTemplateIndex.value]?.contacts_cc || [])] : []
+  const next: EditableTemplate = { name, emails: [...templateDraft.value.emails], contacts_cc: existingCc }
   if (editingTemplateIndex.value >= 0) externalTemplates.value.splice(editingTemplateIndex.value, 1, next)
   else externalTemplates.value.push(next)
   templateDialogVisible.value = false
-  const saved = await persistContacts('联系人组已保存')
+  const saved = await saveUser('联系人组已保存')
   if (!saved) await load()
 }
 
 async function removeTemplate(value: unknown) {
-  const item = value as { name: string; emails: string[] }
+  const item = value as EditableTemplate
+  if (savingUser.value || savingAdmin.value) return
   try {
     await ElMessageBox.confirm(`确认删除联系人组“${item.name}”吗？`, '删除联系人组', { type: 'warning' })
   } catch {
@@ -324,7 +344,7 @@ async function removeTemplate(value: unknown) {
   }
   const index = externalTemplates.value.findIndex((template) => template.name === item.name)
   if (index >= 0) externalTemplates.value.splice(index, 1)
-  const saved = await persistContacts('已删除联系人组')
+  const saved = await saveUser('已删除联系人组')
   if (!saved) await load()
 }
 
@@ -335,14 +355,149 @@ async function testAdminExternal() { if (!settings.value) return; testingAdminEx
 async function testInternal() { if (!settings.value) return; testingInternal.value = true; try { await runMailConnectionTest('internal', settings.value.user_internal) } catch (error) { ElMessage.error(errorMessage(error)) } finally { testingInternal.value = false } }
 async function testUser() { if (!settings.value) return; testingUser.value = true; try { await runMailConnectionTest('external', settings.value.user_external) } catch (error) { ElMessage.error(errorMessage(error)) } finally { testingUser.value = false } }
 
-async function loadExternalAccountContacts(showMessage = true) { if (!settings.value) return; const smtpUser = settings.value.user_external.smtp_user.trim(); if (!smtpUser) { externalPeople.value = []; externalTemplates.value = []; if (showMessage) ElMessage.warning('请先填写外网 SMTP 用户名'); return } loadingExternalContacts.value = true; try { const data = await getExternalAccountContacts(smtpUser); const templatePeople = (data.contact_templates || []).flatMap((item) => [...(item.contacts_to || []), ...(item.contacts_cc || [])]); externalPeople.value = mergeContactPeople([data.contacts_to_people || [], (data.contacts_to || []).map((email) => ({ email })), data.contacts_cc_people || [], (data.contacts_cc || []).map((email) => ({ email })), templatePeople]); externalTemplates.value = editableExternalTemplates(data.contact_templates || []); if (showMessage) ElMessage.success('已读取当前外网账号联系人') } catch (error) { ElMessage.error(errorMessage(error)) } finally { loadingExternalContacts.value = false } }
+async function loadExternalAccountContacts(showMessage = true) {
+  if (!settings.value) return
+  const smtpUser = settings.value.user_external.smtp_user.trim()
+  const reqId = ++externalContactsReqId
+  if (!smtpUser) {
+    externalPeople.value = []
+    externalTemplates.value = []
+    if (showMessage) ElMessage.warning('请先填写外网 SMTP 用户名')
+    return
+  }
+  loadingExternalContacts.value = true
+  try {
+    const data = await getExternalAccountContacts(smtpUser)
+    if (reqId !== externalContactsReqId) return
+    const templatePeople = (data.contact_templates || []).flatMap((item) => [...(item.contacts_to || []), ...(item.contacts_cc || [])])
+    externalPeople.value = mergeContactPeople([
+      data.contacts_to_people || [],
+      (data.contacts_to || []).map((email) => ({ email })),
+      data.contacts_cc_people || [],
+      (data.contacts_cc || []).map((email) => ({ email })),
+      templatePeople,
+    ])
+    externalTemplates.value = editableExternalTemplates(data.contact_templates || [])
+    if (settings.value) {
+      settings.value.user_external.contacts_cc = [...(data.contacts_cc || [])]
+      settings.value.user_external.contacts_cc_people = [...(data.contacts_cc_people || [])]
+    }
+    if (showMessage) ElMessage.success('已读取当前外网账号联系人')
+  } catch (error) {
+    if (reqId !== externalContactsReqId) return
+    ElMessage.error(errorMessage(error))
+  } finally {
+    if (reqId === externalContactsReqId) loadingExternalContacts.value = false
+  }
+}
 async function handleExternalSmtpUserChange() { await loadExternalAccountContacts(false) }
 
-async function load() { loading.value = true; try { settings.value = await getMailSettings(); const internal = settings.value.admin.internal_contacts; internalPeople.value = mergeContactPeople([internal.contacts_people || [], (internal.contacts_to || []).map((email) => ({ email })), (internal.contacts_cc || []).map((email) => ({ email }))]); const external = settings.value.user_external; const templatePeople = (external.contact_templates || []).flatMap((item) => [...(item.contacts_to || []), ...(item.contacts_cc || [])]); externalPeople.value = mergeContactPeople([external.contacts_to_people || [], (external.contacts_to || []).map((email) => ({ email })), external.contacts_cc_people || [], (external.contacts_cc || []).map((email) => ({ email })), templatePeople]); externalTemplates.value = editableExternalTemplates(external.contact_templates) } catch (error) { ElMessage.error(errorMessage(error)) } finally { loading.value = false } }
-async function saveAdmin(successMessage = '管理员邮件配置已保存') { if (!settings.value || !props.session.is_admin) return false; savingAdmin.value = true; try { const people = cleanPeople(internalPeople.value); await saveAdminMailSettings({ internal_server: settings.value.admin.internal_server, external_server: settings.value.admin.external_server, internal_contacts: { contacts: people.map((item) => item.email), contacts_to: people.map((item) => item.email), contacts_cc: [], contacts_people: people } }); ElMessage.success(successMessage); emit('changed'); await load(); return true } catch (error) { ElMessage.error(errorMessage(error)); return false } finally { savingAdmin.value = false } }
-async function persistContacts(successMessage: string) { return contactScope.value === 'internal' ? saveAdmin(successMessage) : saveUser(successMessage) }
-async function saveInternal() { if (!settings.value) return; savingInternal.value = true; try { await saveUserInternalMailSettings({ smtp_user: settings.value.user_internal.smtp_user, smtp_password: settings.value.user_internal.smtp_password, smtp_from: settings.value.user_internal.smtp_from, contacts_to: settings.value.user_internal.contacts_to, contacts_cc: settings.value.user_internal.contacts_cc, contact_templates: settings.value.user_internal.contact_templates }); ElMessage.success('个人内网邮件账号已保存'); emit('changed'); await load() } catch (error) { ElMessage.error(errorMessage(error)) } finally { savingInternal.value = false } }
-async function saveUser(successMessage = '个人外网邮件设置已保存') { if (!settings.value) return false; savingUser.value = true; try { const people = cleanPeople(externalPeople.value); await saveUserExternalMailSettings({ smtp_user: settings.value.user_external.smtp_user, smtp_password: settings.value.user_external.smtp_password, smtp_from: settings.value.user_external.smtp_from, contacts_to: people.map((item) => item.email), contacts_cc: [], contacts_to_people: people, contacts_cc_people: [], contact_templates: saveableExternalTemplates() }); ElMessage.success(successMessage); emit('changed'); await load(); return true } catch (error) { ElMessage.error(errorMessage(error)); return false } finally { savingUser.value = false } }
+async function load() {
+  loading.value = true
+  try {
+    settings.value = await getMailSettings()
+    const internal = settings.value.admin.internal_contacts
+    internalPeople.value = mergeContactPeople([
+      internal.contacts_people || [],
+      (internal.contacts_to || []).map((email) => ({ email })),
+      (internal.contacts_cc || []).map((email) => ({ email })),
+    ])
+    const external = settings.value.user_external
+    const templatePeople = (external.contact_templates || []).flatMap((item) => [...(item.contacts_to || []), ...(item.contacts_cc || [])])
+    externalPeople.value = mergeContactPeople([
+      external.contacts_to_people || [],
+      (external.contacts_to || []).map((email) => ({ email })),
+      external.contacts_cc_people || [],
+      (external.contacts_cc || []).map((email) => ({ email })),
+      templatePeople,
+    ])
+    externalTemplates.value = editableExternalTemplates(external.contact_templates)
+  } catch (error) {
+    ElMessage.error(errorMessage(error))
+  } finally {
+    loading.value = false
+  }
+}
+
+async function saveAdmin(successMessage = '管理员邮件配置已保存') {
+  if (!settings.value || !props.session.is_admin || savingAdmin.value) return false
+  savingAdmin.value = true
+  try {
+    const people = cleanPeople(internalPeople.value)
+    await saveAdminMailSettings({
+      internal_server: settings.value.admin.internal_server,
+      external_server: settings.value.admin.external_server,
+      internal_contacts: {
+        contacts: people.map((item) => item.email),
+        contacts_to: people.map((item) => item.email),
+        contacts_cc: settings.value.admin.internal_contacts.contacts_cc || [],
+        contacts_people: people,
+      },
+    })
+    ElMessage.success(successMessage)
+    emit('changed')
+    await load()
+    return true
+  } catch (error) {
+    ElMessage.error(errorMessage(error))
+    return false
+  } finally {
+    savingAdmin.value = false
+  }
+}
+
+async function persistContacts(successMessage: string) {
+  return contactScope.value === 'internal' ? saveAdmin(successMessage) : saveUser(successMessage)
+}
+
+async function saveInternal() {
+  if (!settings.value || savingInternal.value) return
+  savingInternal.value = true
+  try {
+    await saveUserInternalMailSettings({
+      smtp_user: settings.value.user_internal.smtp_user,
+      smtp_password: settings.value.user_internal.smtp_password,
+      smtp_from: settings.value.user_internal.smtp_from,
+      contacts_to: settings.value.user_internal.contacts_to,
+      contacts_cc: settings.value.user_internal.contacts_cc,
+      contact_templates: settings.value.user_internal.contact_templates,
+    })
+    ElMessage.success('个人内网邮件账号已保存')
+    emit('changed')
+    await load()
+  } catch (error) {
+    ElMessage.error(errorMessage(error))
+  } finally {
+    savingInternal.value = false
+  }
+}
+
+async function saveUser(successMessage = '个人外网邮件设置已保存') {
+  if (!settings.value || savingUser.value) return false
+  savingUser.value = true
+  try {
+    const people = cleanPeople(externalPeople.value)
+    await saveUserExternalMailSettings({
+      smtp_user: settings.value.user_external.smtp_user,
+      smtp_password: settings.value.user_external.smtp_password,
+      smtp_from: settings.value.user_external.smtp_from,
+      contacts_to: people.map((item) => item.email),
+      contacts_cc: settings.value.user_external.contacts_cc || [],
+      contacts_to_people: people,
+      contacts_cc_people: settings.value.user_external.contacts_cc_people || [],
+      contact_templates: saveableExternalTemplates(),
+    })
+    ElMessage.success(successMessage)
+    emit('changed')
+    await load()
+    return true
+  } catch (error) {
+    ElMessage.error(errorMessage(error))
+    return false
+  } finally {
+    savingUser.value = false
+  }
+}
 
 watch([contactScope, contactSearch], () => { contactPage.value = 1 })
 onMounted(load)

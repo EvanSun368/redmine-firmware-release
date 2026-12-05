@@ -179,7 +179,11 @@ def _stage_summary(item: dict[str, Any]) -> str:
 
 def _recover_actions(item: dict[str, Any]) -> list[dict[str, str]]:
     actions: list[dict[str, str]] = []
-    if item.get("index_status") == "failed" and item.get("wiki_title"):
+    needs_rebuild_index = (
+        (item.get("index_status") == "failed" and bool(item.get("wiki_title")))
+        or (item.get("wiki_status") == "success" and item.get("index_status") != "success")
+    )
+    if needs_rebuild_index:
         actions.append({"action": "rebuild_index", "label": "重建索引"})
     if item.get("release_status") == "success" and item.get("wiki_status") != "success":
         if not (item.get("form_payload") or {}).get("has_files"):

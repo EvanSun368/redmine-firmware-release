@@ -32,11 +32,15 @@ class ReleaseModeConverter:
         target_mode = self._normalize_target_mode(target_mode)
         sync = IndexSync(self.client, self.project_id)
         source = self._source_snapshot(sync, target_mode)
+        return self._build_preview(sync, target_mode, source)
+
+    def _build_preview(self, sync: IndexSync, target_mode: str, source: dict[str, Any]) -> dict[str, Any]:
         profile = source["profile"]
         current_mode = source["config_mode"]
         source_mode = source["source_mode"]
         items = source["items"]
         all_items = source["all_items"]
+        unmatched_items = self._unmatched_multi_list_items(profile, items) if target_mode == "inline" else []
         pages_to_write = self._target_pages(sync, profile, items, target_mode)
         pages_to_delete = self._pages_to_delete_after_conversion(profile, all_items, source_mode, target_mode)
         for title in self._legacy_start_pages(profile):
@@ -47,6 +51,12 @@ class ReleaseModeConverter:
         existing_pages = [title for title in pages_to_write if self.client.get_wiki_page(self.project_id, title)]
         config_will_change = source["config_missing"] or current_mode != target_mode or self._config_needs_hub_pages(profile)
         warnings: list[str] = list(source["warnings"])
+        if unmatched_items:
+            labels = ", ".join(str(item.get("page") or item.get("ver") or "unknown") for item in unmatched_items[:5])
+            warnings.append(
+                f"以下 Release 无法匹配到任何型号分类（共 {len(unmatched_items)} 个：{labels}），"
+                "无法安全转换到 inline 模式；请先补充分类配置或调整页面归属。"
+            )
         if source_mode == target_mode:
             warnings.append("当前可识别 Release 内容已经是目标版本模式，执行转换只会切换配置或重建索引。")
         if not items:
@@ -76,27 +86,29 @@ class ReleaseModeConverter:
     def convert(self, target_mode: str) -> dict[str, Any]:
         target_mode = self._normalize_target_mode(target_mode)
         sync = IndexSync(self.client, self.project_id)
-        preview = self.preview(target_mode)
         source = self._source_snapshot(sync, target_mode)
+        preview = self._build_preview(sync, target_mode, source)
         profile = source["profile"]
         current_mode = source["config_mode"]
         source_mode = source["source_mode"]
         items = source["items"]
         all_items = source["all_items"]
 
+        # 1) Write all target pages / inline blocks first (never delete obsolete pages yet).
         converted_count = 0
-        deleted_pages: list[str] = []
+        delete_plan_args: tuple[list[dict[str, Any]], str, str] | None = None
         if source_mode != target_mode and items:
             if source_mode == "page" and target_mode == "inline":
                 converted_count = self._page_to_inline(sync, profile, items)
-                deleted_pages = self._delete_page_list_pages(profile, items)
+                delete_plan_args = (items, "page", "inline")
             elif source_mode == "inline" and target_mode == "page":
                 converted_count = self._inline_to_page(sync, profile, items)
                 self._clean_legacy_model_pages(profile)
-                deleted_pages = self._delete_legacy_list_pages(profile)
+                delete_plan_args = (items, "inline", "page")
             elif source_mode == "mixed" and target_mode == "inline":
                 inline_items = [item for item in items if item.get("_source_mode") == "inline"]
                 page_items = [item for item in items if item.get("_source_mode") == "page"]
+                self._require_matched_categories(profile, items)
                 if inline_items:
                     if self._config_needs_hub_pages(profile):
                         converted_count += self._inline_list_to_hub(sync, profile, inline_items)
@@ -104,32 +116,53 @@ class ReleaseModeConverter:
                         converted_count += self._clean_existing_inline_containers(profile, inline_items)
                 if page_items:
                     converted_count += self._page_to_inline(sync, profile, page_items)
-                deleted_pages = self._delete_pages_after_inline_conversion(profile, all_items, "mixed")
+                delete_plan_args = (all_items, "mixed", "inline")
             elif source_mode == "mixed" and target_mode == "page":
                 inline_items = [item for item in items if item.get("_source_mode") == "inline"]
                 converted_count = self._inline_to_page(sync, profile, inline_items)
                 self._clean_legacy_model_pages(profile)
-                deleted_pages = self._delete_legacy_list_pages(profile)
+                delete_plan_args = (all_items, "mixed", "page")
             else:
                 raise RedmineError(f"不支持的 Release 版本模式转换：{source_mode} -> {target_mode}")
         elif source_mode == target_mode == "inline" and items:
             if self._config_needs_hub_pages(profile):
                 converted_count = self._inline_list_to_hub(sync, profile, items)
-                deleted_pages = self._delete_stale_inline_list_pages(profile, items)
+                delete_plan_args = (items, "inline", "inline")
             else:
                 converted_count = self._clean_existing_inline_containers(profile, items)
-                deleted_pages = self._delete_stale_inline_list_pages(profile, items)
+                delete_plan_args = (items, "inline", "inline")
         elif source_mode == target_mode == "page" and items and self._config_needs_hub_pages(profile):
             converted_count = len(items)
             self._clean_legacy_model_pages(profile)
-            deleted_pages = self._delete_legacy_list_pages(profile)
+            delete_plan_args = (items, "page", "page")
 
+        pending_delete_pages: list[str] = []
+        if delete_plan_args is not None:
+            plan_items, plan_source_mode, plan_target_mode = delete_plan_args
+            pending_delete_pages = self._pages_to_delete_after_conversion(
+                profile,
+                plan_items,
+                plan_source_mode,
+                plan_target_mode,
+            )
+
+        # 2) Update Release_Tool_Config.
         config_updated = False
         if source["config_missing"] or current_mode != target_mode or self._config_needs_hub_pages(profile):
             self._save_config_mode(target_mode, profile)
             config_updated = True
 
+        # 3) Rebuild indexes with the new configuration.
         refreshed_release_count = IndexSync(self.client, self.project_id).refresh_all()
+
+        # 4) Only after all target writes, config save, and index sync succeed, delete obsolete pages.
+        deleted_pages: list[str] = []
+        for title in pending_delete_pages:
+            if not self.client.get_wiki_page(self.project_id, title):
+                continue
+            self.client.delete_wiki_page(self.project_id, title)
+            deleted_pages.append(title)
+
         legacy_start_pages = self._activate_main_page_and_delete_legacy_starts(profile)
         for title in legacy_start_pages:
             if title not in deleted_pages:
@@ -157,7 +190,42 @@ class ReleaseModeConverter:
         release_links = re.findall(r"Release_[A-Za-z0-9_+-]+(?:_NP500)?_FW_", text, re.I)
         if len(release_links) < 2 or not re.search(r"Release\s*Notes|版本列表", text, re.I):
             return []
+        # Only auto-delete Wiki if every non-empty line is purely release-index boilerplate
+        # so arbitrary user documentation on the Wiki home page is never destroyed.
+        if not self._is_pure_release_index_boilerplate(text):
+            return []
         return ["Wiki"]
+
+    def _is_pure_release_index_boilerplate(self, text: str) -> bool:
+        boilerplate_patterns = (
+            re.compile(r"^#{1,6}\s*(?:Release\s*Notes|版本列表|Version\s+List)\s*$", re.I),
+            re.compile(r"^h[1-6]\.\s*(?:Release\s*Notes|版本列表|Version\s+List)\s*$", re.I),
+            re.compile(r"^\{\{>toc\}\}$", re.I),
+            re.compile(r"^[-*_]{3,}$"),
+            re.compile(r"^<!--\s*RELEASE_SYNC_(?:BEGIN|END)\s*-->$"),
+            re.compile(r"^[-*]\s+\[\[Release_[A-Za-z0-9_+-]+(?:_NP500)?_FW_[^\]]+\]\](?:\s*-\s*.*)?$", re.I),
+        )
+        for raw_line in (text or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if not any(pattern.match(line) for pattern in boilerplate_patterns):
+                return False
+        return True
+
+    def _unmatched_multi_list_items(self, profile: WikiProfile, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if profile.mode != "multi_list":
+            return []
+        categories = self._category_map(profile)
+        return [item for item in items if not categories.get(item.get("cat") or "")]
+
+    def _require_matched_categories(self, profile: WikiProfile, items: list[dict[str, Any]]) -> None:
+        unmatched = self._unmatched_multi_list_items(profile, items)
+        if unmatched:
+            labels = ", ".join(str(item.get("page") or item.get("ver") or "unknown") for item in unmatched[:5])
+            raise RedmineError(
+                f"多型号项目存在无法匹配分类的 Release（{labels}），已中止转换以避免误写入主页面或丢失原页面。"
+            )
 
     def _activate_main_page_and_delete_legacy_starts(self, profile: WikiProfile) -> list[str]:
         page = self.client.get_wiki_page(self.project_id, profile.main_page)
@@ -208,11 +276,15 @@ class ReleaseModeConverter:
         return cleaned
 
     def _inline_list_to_hub(self, sync: IndexSync, profile: WikiProfile, items: list[dict[str, Any]]) -> int:
+        self._require_matched_categories(profile, items)
         versions = self._version_ids()
         categories = self._category_map(profile)
+        container_initial_texts: dict[str, str] = {}
         container_texts: dict[str, str] = {}
         container_versions: dict[str, int | None] = {}
+        container_parents: dict[str, str | None] = {}
         source_texts: dict[str, str] = {}
+        version_updates: list[tuple[int, str, str]] = []
         converted = 0
         for item in items:
             inline_target = parse_inline_ref(item.get("page") or "")
@@ -225,37 +297,50 @@ class ReleaseModeConverter:
                 continue
             if target_container not in container_texts:
                 container = self.client.get_wiki_page(self.project_id, target_container)
+                raw_text = (container or {}).get("text", "")
+                container_initial_texts[target_container] = raw_text
                 container_texts[target_container] = self._clean_inline_container_text(
-                    (container or {}).get("text", ""),
+                    raw_text,
                     profile,
                     category,
                 )
                 container_versions[target_container] = (container or {}).get("version")
+                container_parents[target_container] = self._inline_conversion_parent_title(
+                    profile,
+                    target_container,
+                    category,
+                )
             if source_container not in source_texts:
                 source = self.client.get_wiki_page(self.project_id, source_container)
                 source_texts[source_container] = (source or {}).get("text", "")
             block = self._inline_full_block(source_texts[source_container], block_id)
             if not block:
                 continue
-            new_text = normalize_inline_release_page(replace_inline_release_block(container_texts[target_container], block_id, block))
-            container_texts[target_container] = new_text
-            self.client.put_wiki_page(
-                self.project_id,
-                target_container,
-                new_text,
-                "release mode inline container migration",
-                parent_title=self._inline_conversion_parent_title(profile, target_container, category),
-                version=container_versions[target_container],
+            new_text = normalize_inline_release_page(
+                replace_inline_release_block(container_texts[target_container], block_id, block)
             )
-            container_versions[target_container] = int(container_versions[target_container] or 0) + 1
+            container_texts[target_container] = new_text
             version_name = item.get("ver") or ""
             if versions.get(version_name):
-                self.client.update_version(
-                    int(versions[version_name]),
-                    wiki_page_title=target_container,
-                    due_date=item.get("date") or "",
-                )
+                version_updates.append((int(versions[version_name]), target_container, item.get("date") or ""))
             converted += 1
+
+        for target_container, new_text in container_texts.items():
+            if container_versions[target_container] is None or new_text != container_initial_texts[target_container]:
+                self.client.put_wiki_page(
+                    self.project_id,
+                    target_container,
+                    new_text,
+                    "release mode inline container migration",
+                    parent_title=container_parents[target_container],
+                    version=container_versions[target_container],
+                )
+        for version_id, target_container, due_date in version_updates:
+            self.client.update_version(
+                version_id,
+                wiki_page_title=target_container,
+                due_date=due_date,
+            )
         return converted
 
     def _source_snapshot(self, sync: IndexSync, target_mode: str) -> dict[str, Any]:
@@ -411,10 +496,14 @@ class ReleaseModeConverter:
         return result
 
     def _page_to_inline(self, sync: IndexSync, profile: WikiProfile, items: list[dict[str, Any]]) -> int:
+        self._require_matched_categories(profile, items)
         versions = self._version_ids()
         categories = self._category_map(profile)
+        container_initial_texts: dict[str, str] = {}
         container_texts: dict[str, str] = {}
         container_versions: dict[str, int | None] = {}
+        container_parents: dict[str, str | None] = {}
+        version_updates: list[tuple[int, str, str]] = []
         converted = 0
         for item in items:
             title = item.get("page") or ""
@@ -438,31 +527,42 @@ class ReleaseModeConverter:
             )
             if container_page not in container_texts:
                 container = self.client.get_wiki_page(self.project_id, container_page)
+                raw_text = (container or {}).get("text", "")
+                container_initial_texts[container_page] = raw_text
                 container_texts[container_page] = self._clean_inline_container_text(
-                    (container or {}).get("text", ""),
+                    raw_text,
                     profile,
                     category,
                 )
                 container_versions[container_page] = (container or {}).get("version")
+                container_parents[container_page] = self._inline_conversion_parent_title(
+                    profile,
+                    container_page,
+                    category,
+                )
             current_text = container_texts[container_page]
             new_text = replace_inline_release_block(current_text, title, block)
             container_texts[container_page] = new_text
-            self.client.put_wiki_page(
-                self.project_id,
-                container_page,
-                new_text,
-                "release mode conversion to inline",
-                parent_title=self._inline_conversion_parent_title(profile, container_page, category),
-                version=container_versions[container_page],
-            )
-            container_versions[container_page] = int(container_versions[container_page] or 0) + 1
             if versions.get(version_name):
-                self.client.update_version(
-                    int(versions[version_name]),
-                    wiki_page_title=container_page,
-                    due_date=parsed.get("release_date") or "",
-                )
+                version_updates.append((int(versions[version_name]), container_page, parsed.get("release_date") or ""))
             converted += 1
+
+        for container_page, new_text in container_texts.items():
+            if container_versions[container_page] is None or new_text != container_initial_texts[container_page]:
+                self.client.put_wiki_page(
+                    self.project_id,
+                    container_page,
+                    new_text,
+                    "release mode conversion to inline",
+                    parent_title=container_parents[container_page],
+                    version=container_versions[container_page],
+                )
+        for version_id, container_page, due_date in version_updates:
+            self.client.update_version(
+                version_id,
+                wiki_page_title=container_page,
+                due_date=due_date,
+            )
         return converted
 
     def _clean_inline_container_text(
@@ -557,7 +657,10 @@ class ReleaseModeConverter:
         result: list[str] = []
         if target_mode == "inline":
             for item in items:
-                page = self._inline_conversion_container(profile, categories.get(item.get("cat") or ""))
+                category = categories.get(item.get("cat") or "")
+                if profile.mode == "multi_list" and not category:
+                    continue
+                page = self._inline_conversion_container(profile, category)
                 if page and page not in result:
                     result.append(page)
             return result
@@ -856,19 +959,54 @@ class ReleaseModeConverter:
 
     def _config_uses_hub_pages(self, body: str) -> str:
         lines = body.splitlines()
-        result: list[str] = []
-        current_hub = ""
-        for line in lines:
-            hub_match = re.match(r"^(\s*hub_page\s*:\s*)(\S+)\s*$", line)
-            if hub_match:
-                current_hub = hub_match.group(2).strip()
-                result.append(line)
+        result = list(lines)
+        hub_re = re.compile(
+            r"^(?P<prefix>\s*(?:-\s*)?(?:hub_page|hub)\s*:\s*)(?P<value>'[^']*'|\"[^\"]*\"|[^\s#]+)(?P<tail>.*)$"
+        )
+        list_re = re.compile(
+            r"^(?P<prefix>\s*(?:-\s*)?(?:list_page|list)\s*:\s*)(?P<value>'[^']*'|\"[^\"]*\"|[^\s#]+)(?P<tail>.*)$"
+        )
+        in_categories = False
+        item_start: int | None = None
+
+        def flush_item(start_idx: int, end_idx: int) -> None:
+            hub_raw = ""
+            for idx in range(start_idx, end_idx):
+                match = hub_re.match(result[idx])
+                if match:
+                    hub_raw = match.group("value").strip()
+                    break
+            if not hub_raw:
+                return
+            for idx in range(start_idx, end_idx):
+                match = list_re.match(result[idx])
+                if match:
+                    result[idx] = f"{match.group('prefix')}{hub_raw}{match.group('tail')}"
+
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped == "categories:":
+                if item_start is not None:
+                    flush_item(item_start, idx)
+                    item_start = None
+                in_categories = True
                 continue
-            list_match = re.match(r"^(\s*list_page\s*:\s*)\S+\s*$", line)
-            if list_match and current_hub:
-                result.append(f"{list_match.group(1)}{current_hub}")
+            if not in_categories:
                 continue
-            result.append(line)
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("```") or (not line.startswith((" ", "\t")) and not stripped.startswith("- ")):
+                if item_start is not None:
+                    flush_item(item_start, idx)
+                    item_start = None
+                in_categories = False
+                continue
+            if stripped.startswith("- "):
+                if item_start is not None:
+                    flush_item(item_start, idx)
+                item_start = idx
+        if item_start is not None:
+            flush_item(item_start, len(lines))
         return "\n".join(result)
 
     def _normalize_target_mode(self, target_mode: str) -> str:

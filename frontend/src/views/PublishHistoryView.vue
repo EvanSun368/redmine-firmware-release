@@ -29,6 +29,7 @@
                 :key="action.action"
                 size="small"
                 :type="action.action === 'continue' ? 'warning' : 'primary'"
+                :disabled="recoveringId !== null"
                 :loading="recoveringId === scope.row.id && recoveringAction === action.action"
                 @click="recover(scope.row, action.action)"
               >{{ action.label }}</el-button>
@@ -39,15 +40,14 @@
       </el-table>
     </el-card>
 
-    <el-dialog v-model="logDialogVisible" title="恢复日志" width="820px" destroy-on-close>
-      <div class="release-log"><div v-for="(item, index) in logs" :key="index">{{ index + 1 }}. {{ item }}</div></div>
-    </el-dialog>
+    <ExecutionLogDialog v-model="logDialogVisible" :logs="logs" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import ExecutionLogDialog from '../components/ExecutionLogDialog.vue'
 import { errorLogs, errorMessage, getPublishHistory, recoverPublishHistory, type PublishHistoryItem } from '../api/http'
 import type { Project } from '../types'
 
@@ -83,6 +83,17 @@ function statusLabel(value: unknown, field: 'release_status' | 'file_status' | '
 
 async function recover(value: unknown, action: 'rebuild_index' | 'continue') {
   const row = value as PublishHistoryItem
+  if (recoveringId.value !== null) return
+  const actionLabel = row.recover_actions?.find((item) => item.action === action)?.label || action
+  try {
+    await ElMessageBox.confirm(
+      `确认对 ${row.project_id} / ${row.version_name || row.wiki_title} 执行恢复操作：${actionLabel}？`,
+      '确认恢复发布记录',
+      { confirmButtonText: '确认执行', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch {
+    return
+  }
   recoveringId.value = row.id
   recoveringAction.value = action
   logs.value = []

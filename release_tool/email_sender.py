@@ -26,6 +26,12 @@ class EmailSettings:
 
 
 _EMAIL_SPLIT_RE = re.compile(r"[;,，；\s]+")
+_ALLOWED_ATTACHMENT_MAINTYPES = {"application", "text", "image", "audio", "video"}
+
+
+def _reject_header_newlines(value: str, label: str) -> None:
+    if "\r" in value or "\n" in value:
+        raise EmailSendError(f"{label}不能包含换行符")
 
 
 def split_emails(*values: object) -> list[str]:
@@ -76,25 +82,45 @@ def send_release_email(
         raise EmailSendError("请填写或选择至少一个收件人")
 
     cc_addrs = cc_addrs or []
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = settings.smtp_from
-    msg["To"] = ", ".join(to_addrs)
-    if cc_addrs:
-        msg["Cc"] = ", ".join(cc_addrs)
-    msg.set_content(body)
+    _reject_header_newlines(subject or "", "邮件主题")
+    _reject_header_newlines(settings.smtp_from or "", "发件人邮箱")
+    for addr in to_addrs:
+        _reject_header_newlines(addr or "", "收件人邮箱")
+    for addr in cc_addrs:
+        _reject_header_newlines(addr or "", "抄送邮箱")
+    for filename, _description, _content in attachments:
+        _reject_header_newlines(filename or "", "附件文件名")
 
     try:
         validate_mail_attachment_batch(attachments)
     except Exception as exc:
         raise EmailSendError(str(exc)) from exc
-    for filename, _description, content in attachments:
-        data = content_bytes(content)
-        if not data:
-            continue
-        mime_type, _encoding = mimetypes.guess_type(filename)
-        maintype, subtype = (mime_type or "application/octet-stream").split("/", 1)
-        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+
+    try:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = settings.smtp_from
+        msg["To"] = ", ".join(to_addrs)
+        if cc_addrs:
+            msg["Cc"] = ", ".join(cc_addrs)
+        msg.set_content(body)
+
+        for filename, _description, content in attachments:
+            data = content_bytes(content)
+            if not data:
+                continue
+            mime_type, _encoding = mimetypes.guess_type(filename)
+            if mime_type and "/" in mime_type:
+                maintype, subtype = mime_type.split("/", 1)
+            else:
+                maintype, subtype = "application", "octet-stream"
+            if maintype not in _ALLOWED_ATTACHMENT_MAINTYPES:
+                maintype, subtype = "application", "octet-stream"
+            msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+    except EmailSendError:
+        raise
+    except Exception as exc:
+        raise EmailSendError(f"构造邮件内容失败：{exc}") from exc
 
     recipients = to_addrs + cc_addrs
     try:

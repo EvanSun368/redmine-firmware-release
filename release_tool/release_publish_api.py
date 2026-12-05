@@ -25,6 +25,7 @@ from .mail_delivery_helpers import validate_notice_preflight as _validate_notice
 from .publisher import ReleasePublisher
 from .redmine_api import RedmineClient, RedmineError
 from .release_helpers import invalidate_release_rows, list_release_rows, validate_release_preflight
+from .release_lock import PublishLockTimeout, acquire_publish_lock
 from .release_page import ReleaseForm, proj_tag_from_project
 from .release_planner import ReleasePlanner
 from .release_publish_history import create_publish_history, fail_interrupted_publish_history, get_publish_history, list_publish_history, update_publish_history
@@ -164,7 +165,15 @@ def register_release_publish_routes(app: FastAPI) -> None:
 
         try:
             logs.append(f"开始{action}：项目 {project_id}")
-            validate_release_preflight(project_id, version_name, release_date, commit, items)
+            validate_release_preflight(
+                project_id,
+                version_name,
+                release_date,
+                commit,
+                items,
+                product_line=product_line,
+                filenames=[name for name, _desc, _content in file_rows],
+            )
             logs.append("基础字段预检查通过")
             logs.append(f"变更说明校验通过：{len(items)} 条")
             if notice_enabled:
@@ -234,6 +243,48 @@ def register_release_publish_routes(app: FastAPI) -> None:
                 status_code=409 if "已被其他用户修改" in str(exc) else 400,
                 content={
                     "detail": str(exc),
+                    "logs": logs,
+                    "publish_history_id": history_id,
+                    "partial": partial,
+                    "release_status": failed_item.get("release_status", "failed"),
+                    "file_status": failed_item.get("file_status", "failed"),
+                    "wiki_status": failed_item.get("wiki_status", "failed"),
+                    "index_status": failed_item.get("index_status", "failed"),
+                    "recover_actions": failed_item.get("recover_actions", []),
+                },
+            )
+        except Exception as exc:
+            logs.append(f"{action}异常失败：{exc}")
+            title = title or str(plan.get("target_page") or "")
+            failed_item: Dict[str, Any] = {}
+            try:
+                current_item = get_publish_history(history_id) or {}
+                stage_fixes = {
+                    field: "failed"
+                    for field in ("release_status", "file_status", "wiki_status", "index_status")
+                    if current_item.get(field) == "running"
+                }
+                if not stage_fixes and all(
+                    current_item.get(field) in {"pending", "", None}
+                    for field in ("release_status", "file_status", "wiki_status", "index_status")
+                ):
+                    stage_fixes["release_status"] = "failed"
+                update_publish_history(
+                    history_id,
+                    wiki_title=title,
+                    mail_status="skipped",
+                    error_message=str(exc),
+                    logs=logs,
+                    **stage_fixes,
+                )
+                failed_item = get_publish_history(history_id) or {}
+            except Exception:
+                pass
+            partial = any(failed_item.get(field) == "success" for field in ("release_status", "file_status", "wiki_status"))
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "detail": f"发布过程中发生未预期错误：{exc}",
                     "logs": logs,
                     "publish_history_id": history_id,
                     "partial": partial,
@@ -324,7 +375,12 @@ def register_release_publish_routes(app: FastAPI) -> None:
         try:
             if action == "rebuild_index":
                 progress("index", "running")
-                count = IndexSync(client, project_id).refresh_all()
+                lock_key = f"project:{project_id}".lower()
+                try:
+                    with acquire_publish_lock(lock_key):
+                        count = IndexSync(client, project_id).refresh_all()
+                except PublishLockTimeout as exc:
+                    raise RedmineError(str(exc)) from exc
                 invalidate_release_rows(project_id)
                 logs.append(f"恢复操作：重建版本索引完成，共处理 {count} 条 Release 记录")
                 update_publish_history(history_id, index_status="success", logs=logs, error_message="")

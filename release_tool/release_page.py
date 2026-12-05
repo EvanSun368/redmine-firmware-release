@@ -252,7 +252,7 @@ def _ensure_inline_toc(page_text: str) -> str:
 
 def _normalize_inline_block_headings(page_text: str) -> str:
     pattern = re.compile(
-        rf"({re.escape(INLINE_BEGIN_PREFIX)}.*?\s*-->)(?P<body>.*?)({re.escape(INLINE_END_PREFIX)}.*?\s*-->)",
+        rf"(?P<begin>{re.escape(INLINE_BEGIN_PREFIX)}(?P<block_id>.*?)\s*-->)(?P<body>.*?)(?P<end>{re.escape(INLINE_END_PREFIX)}(?P=block_id)\s*-->)",
         re.S,
     )
 
@@ -263,7 +263,7 @@ def _normalize_inline_block_headings(page_text: str) -> str:
         body = _remove_inline_internal_separator(body)
         body = _remove_inline_migration_source(body)
         body = re.sub(r"^#{2,6}\s+(变更说明|固件文件|迁移来源)\s*$", r"**\1**", body, flags=re.M)
-        return f"{match.group(1)}\n{body.strip()}\n{match.group(3)}"
+        return f"{match.group('begin')}\n{body.strip()}\n{match.group('end')}"
 
     return pattern.sub(repl, page_text or "")
 
@@ -512,6 +512,9 @@ def _release_body_markdown(
     )
 
 
+_MD_TABLE_SEP_RE = re.compile(r"^\|[\s:-]+(?:\|[\s:-]+)*\|?$")
+
+
 def parse_release_files(text: str) -> list[dict[str, str | None]]:
     """解析 Release Wiki 中已有的固件文件表。"""
     files: list[dict[str, str | None]] = []
@@ -521,14 +524,22 @@ def parse_release_files(text: str) -> list[dict[str, str | None]]:
     if not section:
         return files
 
+    header_skipped = False
     for raw_line in section.group(1).splitlines():
         line = raw_line.strip()
-        if not line.startswith("|") or "---" in line or "文件名" in line:
+        if not line.startswith("|") or _MD_TABLE_SEP_RE.match(line):
             continue
         cells = _split_table_row(line)
         if not cells:
             continue
         file_cell = cells[0]
+        if (
+            not header_skipped
+            and file_cell in {"文件名", "Filename", "File"}
+            and (len(cells) < 2 or cells[1] in {"说明", "Description", "备注", "大小", "Size", "SHA256", ""})
+        ):
+            header_skipped = True
+            continue
         if not file_cell or file_cell == "（无）":
             continue
         desc = cells[1] if len(cells) > 1 else ""

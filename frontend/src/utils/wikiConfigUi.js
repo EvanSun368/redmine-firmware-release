@@ -3,10 +3,28 @@ const END = '<!-- RELEASE_CONFIG_END -->'
 
 function valueAfterColon(line) {
   const value = line.slice(line.indexOf(':') + 1).trim()
-  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-    return value.slice(1, -1)
+  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+    try {
+      return JSON.parse(value)
+    } catch {
+      return value.slice(1, -1)
+    }
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
+    return value.slice(1, -1).replace(/''/g, "'")
   }
   return value
+}
+
+function yamlScalar(raw) {
+  const text = String(raw ?? '')
+  if (!text) return '""'
+  const needsQuote =
+    /^\s|\s$/.test(text) ||
+    /:\s|#$|\s#|^[-?:,\[\]{}#&*!|>'"%@`]|[\r\n"']/.test(text) ||
+    /^(?:true|false|null|~|yes|no|on|off)$/i.test(text)
+  if (!needsQuote) return text
+  return JSON.stringify(text)
 }
 
 export function parseWikiConfigText(text) {
@@ -68,11 +86,15 @@ export function parseWikiConfigText(text) {
 }
 
 function categoryYaml(item) {
+  const key = item.key.trim()
+  const title = item.title.trim() || key
+  const hubPage = item.hubPage.trim()
+  const listPage = item.listPage.trim() || hubPage
   return [
-    `  - key: ${item.key.trim()}`,
-    `    title: ${item.title.trim() || item.key.trim()}`,
-    `    hub_page: ${item.hubPage.trim()}`,
-    `    list_page: ${(item.listPage.trim() || item.hubPage.trim())}`,
+    `  - key: ${yamlScalar(key)}`,
+    `    title: ${yamlScalar(title)}`,
+    `    hub_page: ${yamlScalar(hubPage)}`,
+    `    list_page: ${yamlScalar(listPage)}`,
   ].join('\n')
 }
 
@@ -91,7 +113,7 @@ export function buildWikiConfigText(config) {
       })].join('\n')
     : `${mainPage}\n└── ${detailIsPage ? '每个版本独立页面' : '页内保存全部版本'}`
   const prefix = detailIsPage && config.releasePagePrefix.trim()
-    ? `release_page_prefix: ${config.releasePagePrefix.trim()}\n`
+    ? `release_page_prefix: ${yamlScalar(config.releasePagePrefix.trim())}\n`
     : ''
   const categoryBlock = isMulti
     ? `categories:\n${categories.map(categoryYaml).join('\n\n')}\n`
@@ -111,10 +133,10 @@ ${structure}
 
 ${BEGIN}
 \`\`\`yaml
-mode: ${config.mode}
-text_format: ${config.textFormat || 'common_mark'}
-main_page: ${mainPage}
-release_detail_mode: ${config.releaseDetailMode}
+mode: ${yamlScalar(config.mode)}
+text_format: ${yamlScalar(config.textFormat || 'common_mark')}
+main_page: ${yamlScalar(mainPage)}
+release_detail_mode: ${yamlScalar(config.releaseDetailMode)}
 ${prefix}${categoryBlock}\`\`\`
 ${END}
 `

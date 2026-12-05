@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Dict
+from typing import Callable, Dict
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,8 +17,14 @@ from fastapi.staticfiles import StaticFiles
 
 from .redmine_api import RedmineError
 
+
 async def redmine_error_handler(_request: Request, exc: RedmineError) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+def _cors_origins() -> list[str]:
+    raw = os.environ.get("RELEASE_TOOL_CORS_ORIGINS", "")
+    return [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
 
 
 def _mount_frontend(app: FastAPI) -> None:
@@ -40,19 +47,28 @@ def _mount_frontend(app: FastAPI) -> None:
 
 def create_base_app() -> FastAPI:
     app = FastAPI(title="Redmine Firmware Release API")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    cors_origins = _cors_origins()
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Callable):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
     app.add_exception_handler(RedmineError, redmine_error_handler)
     _mount_frontend(app)
     return app
-
-
-app = create_base_app()
 
 
 def main() -> None:

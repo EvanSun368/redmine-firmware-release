@@ -15,7 +15,7 @@
         <el-select v-model="projectId" placeholder="选择项目" filterable style="width: 320px">
           <el-option v-for="project in projects" :key="project.identifier" :label="`${project.name} (${project.identifier})`" :value="project.identifier" />
         </el-select>
-        <el-button @click="load">读取当前配置</el-button>
+        <el-button :loading="loadingConfig" @click="load">读取当前配置</el-button>
         <span class="toolbar-spacer" />
         <el-select v-model="templateKey" placeholder="快速套用结构" style="width: 280px">
           <el-option v-for="item in templates" :key="String(item[1])" :label="String(item[0])" :value="String(item[1])" />
@@ -143,8 +143,21 @@
         </el-collapse-item>
       </el-collapse>
 
+      <el-alert
+        v-if="projectId && loadedProjectId !== projectId && !loadingConfig"
+        class="card"
+        type="warning"
+        :closable="false"
+        show-icon
+        title="当前项目的配置尚未读取完成，为避免误覆盖，请先点击“读取当前配置”后再保存。"
+      />
       <div class="toolbar save-actions">
-        <el-button type="primary" @click="save">保存结构并生成缺失页面</el-button>
+        <el-button
+          type="primary"
+          :loading="saving"
+          :disabled="!projectId || loadedProjectId !== projectId || loadingConfig || saving"
+          @click="save"
+        >保存结构并生成缺失页面</el-button>
         <el-button :loading="previewing" @click="previewRefresh">预览重建索引</el-button>
         <el-button type="warning" :loading="refreshing" @click="refreshIndex">确认重建索引</el-button>
       </div>
@@ -251,6 +264,12 @@ import type { WikiConfigCategoryForm, WikiConfigForm } from '../utils/wikiConfig
 
 const props = defineProps<{ projects: Project[] }>()
 const projectId = ref(props.projects[0]?.identifier || '')
+const loadedProjectId = ref('')
+const loadingConfig = ref(false)
+const saving = ref(false)
+let loadReqId = 0
+let suppressFormWatch = false
+const formDirty = ref(false)
 const templateKey = ref('single_list')
 const templates = ref<Array<[string, string]>>([])
 type CategoryRow = WikiConfigCategoryForm & { id: number }
@@ -276,6 +295,10 @@ const previewingConvert = ref(false)
 const converting = ref(false)
 const formErrors = computed(() => validateWikiConfigForm(form))
 const legacyListPages = computed(() => form.categories.filter((item) => item.listPage && item.listPage !== item.hubPage))
+const projectLabel = computed(() => {
+  const found = props.projects.find((item) => item.identifier === projectId.value)
+  return found ? `${found.name} (${found.identifier})` : projectId.value
+})
 
 watch(
   () => props.projects,
@@ -285,24 +308,35 @@ watch(
   { immediate: true }
 )
 
-watch(projectId, () => {
+watch(projectId, (next) => {
   refreshPreview.value = null
   convertPreview.value = null
+  loadedProjectId.value = ''
+  if (next) void load()
 })
 
 watch(form, () => {
+  if (suppressFormWatch) return
+  formDirty.value = true
   text.value = buildWikiConfigText(form)
   refreshPreview.value = null
-}, { deep: true })
+}, { deep: true, flush: 'sync' })
 
-function replaceForm(value: WikiConfigForm) {
-  form.mode = value.mode
-  form.mainPage = value.mainPage
-  form.releaseDetailMode = value.releaseDetailMode
-  form.textFormat = value.textFormat
-  form.releasePagePrefix = value.releasePagePrefix
-  form.categories = value.categories.map((item) => ({ ...item, id: nextCategoryId++ }))
-  text.value = buildWikiConfigText(form)
+function replaceForm(value: WikiConfigForm, options: { syncText?: boolean } = {}) {
+  suppressFormWatch = true
+  try {
+    form.mode = value.mode
+    form.mainPage = value.mainPage
+    form.releaseDetailMode = value.releaseDetailMode
+    form.textFormat = value.textFormat
+    form.releasePagePrefix = value.releasePagePrefix
+    form.categories = value.categories.map((item) => ({ ...item, id: nextCategoryId++ }))
+    if (options.syncText) {
+      text.value = buildWikiConfigText(form)
+    }
+  } finally {
+    suppressFormWatch = false
+  }
 }
 
 function addCategory() {
@@ -351,7 +385,8 @@ function applyRawText() {
     message.value = '无法识别原始配置，请检查配置标记、结构方式和主页面。'
     return ElMessage.warning(message.value)
   }
-  replaceForm(parsed)
+  replaceForm(parsed, { syncText: false })
+  formDirty.value = false
   ok.value = true
   message.value = '原始配置已应用到可视化表单。'
   ElMessage.success(message.value)
@@ -359,11 +394,16 @@ function applyRawText() {
 
 async function generate() {
   if (!projectId.value) return ElMessage.warning('请选择项目')
+  const targetProjectId = projectId.value
   try {
-    const data = await generateWikiConfig(projectId.value, templateKey.value)
+    const data = await generateWikiConfig(targetProjectId, templateKey.value)
+    if (projectId.value !== targetProjectId) return
     const parsed = parseWikiConfigText(data.text)
     if (!parsed) throw new Error('模板内容无法转换为可视化配置')
-    replaceForm(parsed)
+    replaceForm(parsed, { syncText: false })
+    text.value = data.text
+    formDirty.value = false
+    loadedProjectId.value = targetProjectId
     message.value = data.message
     ok.value = true
   } catch (error) {
@@ -373,20 +413,29 @@ async function generate() {
 
 async function load() {
   if (!projectId.value) return ElMessage.warning('请选择项目')
+  const targetProjectId = projectId.value
+  const reqId = ++loadReqId
+  loadingConfig.value = true
   try {
-    const data = await getWikiConfig(projectId.value)
+    const data = await getWikiConfig(targetProjectId)
+    if (reqId !== loadReqId) return
     text.value = data.text
     message.value = data.message
+    loadedProjectId.value = targetProjectId
+    formDirty.value = false
     const parsed = parseWikiConfigText(data.text)
     if (parsed) {
-      replaceForm(parsed)
+      replaceForm(parsed, { syncText: false })
       ok.value = true
     } else {
       ok.value = false
       if (data.text) message.value = `${data.message}。可在“高级”区域检查原始内容。`
     }
   } catch (error) {
+    if (reqId !== loadReqId) return
     ElMessage.error(errorMessage(error))
+  } finally {
+    if (reqId === loadReqId) loadingConfig.value = false
   }
 }
 
@@ -402,6 +451,9 @@ async function check() {
 
 async function save() {
   if (!projectId.value) return ElMessage.warning('请选择项目')
+  if (loadedProjectId.value !== projectId.value) {
+    return ElMessage.warning('当前项目配置尚未读取，请先点击“读取当前配置”')
+  }
   if (formErrors.value.length) {
     ok.value = false
     message.value = formErrors.value.join('\n')
@@ -410,14 +462,31 @@ async function save() {
   if (legacyListPages.value.length) {
     return ElMessage.warning('当前仍有旧式 *_List 页面，请先执行下方版本布局转换')
   }
+  const targetProjectId = projectId.value
   try {
-    text.value = buildWikiConfigText(form)
-    const data = await saveWikiConfig(projectId.value, text.value)
+    await ElMessageBox.confirm(
+      `确认将当前结构配置保存到项目「${projectLabel.value}」并生成缺失的 Wiki 页面吗？`,
+      '确认保存结构配置',
+      { confirmButtonText: '确认保存', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch {
+    return
+  }
+  saving.value = true
+  try {
+    if (formDirty.value || !text.value.trim()) {
+      text.value = buildWikiConfigText(form)
+    }
+    const data = await saveWikiConfig(targetProjectId, text.value)
+    loadedProjectId.value = targetProjectId
+    formDirty.value = false
     message.value = data.message
     ok.value = true
     ElMessage.success('已保存')
   } catch (error) {
     ElMessage.error(errorMessage(error))
+  } finally {
+    saving.value = false
   }
 }
 

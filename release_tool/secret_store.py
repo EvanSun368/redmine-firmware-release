@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import logging
 import os
 from ctypes import wintypes
+
+logger = logging.getLogger(__name__)
 
 DPAPI_PREFIX = "dpapi:"
 PLAIN64_PREFIX = "plain64:"
@@ -98,6 +101,7 @@ def unprotect_secret(value: str) -> str:
         if text.startswith(PLAIN64_PREFIX):
             raw = base64.b64decode(text[len(PLAIN64_PREFIX):])
             return raw.decode("utf-8")
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to unprotect stored secret: %s", exc)
         return ""
     return text

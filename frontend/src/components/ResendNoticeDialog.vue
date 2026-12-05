@@ -63,7 +63,9 @@ const sending = ref(false)
 const mailScope = ref('internal')
 const contactsTo = ref<string[]>([])
 const contactsCc = ref<string[]>([])
+const contactPeople = ref<Array<{ name: string; email: string }>>([])
 const contactTemplates = ref<ContactTemplateConfig[]>([])
+let contactsReqId = 0
 const selectedTemplateNames = ref<string[]>([])
 const mailTo = ref<string[]>([])
 const mailCc = ref<string[]>([])
@@ -76,11 +78,36 @@ const attachmentNames = computed(() => props.files.map((file) => file.filename).
 const attachmentIssue = computed(() => publishedAttachmentIssue(props.files))
 
 function emitVisible(value: boolean) { if (!sending.value) emit('update:modelValue', value) }
-function contactLabel(email: string): string { const key = email.trim().toLowerCase(); for (const template of contactTemplates.value) { const contact = [...template.contacts_to, ...template.contacts_cc].find((item) => item.email.trim().toLowerCase() === key); if (contact) return `${contact.name || contact.email.split('@')[0]} <${contact.email}>` } return email }
+function contactLabel(email: string): string {
+  const key = email.trim().toLowerCase()
+  const named = contactPeople.value.find((item) => item.email.trim().toLowerCase() === key)
+  if (named) return `${named.name || named.email.split('@')[0]} <${named.email}>`
+  for (const template of contactTemplates.value) {
+    const contact = [...template.contacts_to, ...template.contacts_cc].find((item) => item.email.trim().toLowerCase() === key)
+    if (contact) return `${contact.name || contact.email.split('@')[0]} <${contact.email}>`
+  }
+  return email
+}
 function applyContactTemplates() { const selected = contactTemplates.value.filter((item) => selectedTemplateNames.value.includes(item.name)); mailTo.value = mergeEmails(selected.map((item) => item.contacts_to.map((contact) => contact.email))); mailCc.value = mergeEmails(selected.map((item) => item.contacts_cc.map((contact) => contact.email))) }
 function generateMailContent() { mailSubject.value = buildMailSubject(mailScope.value, attachmentNames.value, props.versionName, props.releaseDate); mailBody.value = buildMailBody(mailScope.value, attachmentNames.value, props.versionName, props.releaseDate, props.commit, props.changelog) }
 function resetMailContent() { mailContentEdited.value = false; generateMailContent() }
-async function loadContacts() { try { const data = await getContacts(mailScope.value); contactsTo.value = data.contacts_to; contactsCc.value = data.contacts_cc; contactTemplates.value = data.contact_templates || []; selectedTemplateNames.value = []; mailTo.value = []; mailCc.value = [] } catch (error) { ElMessage.error(friendlyReleaseError(errorMessage(error))) } }
+async function loadContacts() {
+  const reqId = ++contactsReqId
+  try {
+    const data = await getContacts(mailScope.value)
+    if (reqId !== contactsReqId) return
+    contactsTo.value = data.contacts_to
+    contactsCc.value = data.contacts_cc
+    contactPeople.value = [...(data.contacts_to_people || []), ...(data.contacts_cc_people || [])]
+    contactTemplates.value = data.contact_templates || []
+    selectedTemplateNames.value = []
+    mailTo.value = []
+    mailCc.value = []
+  } catch (error) {
+    if (reqId !== contactsReqId) return
+    ElMessage.error(friendlyReleaseError(errorMessage(error)))
+  }
+}
 function onScopeChange() { if (!mailContentEdited.value) generateMailContent(); loadContacts() }
 function buildFormData(): FormData { const data = new FormData(); data.append('project_id', props.projectId); data.append('wiki_title', props.wikiTitle); data.append('version_name', props.versionName); data.append('mail_scope', mailScope.value); data.append('mail_to', [mailTo.value.join(','), manualMailTo.value].filter(Boolean).join(',')); data.append('mail_cc', [mailCc.value.join(','), manualMailCc.value].filter(Boolean).join(',')); data.append('mail_subject', mailSubject.value); data.append('mail_body', mailBody.value); data.append('send_type', 'resend'); return data }
 function noticeError(): string { if (!props.projectId.trim()) return '请选择项目'; if (!props.wikiTitle.trim()) return '请选择要补发邮件的版本'; if (!mergeEmails([mailTo.value, splitEmails(manualMailTo.value)]).length) return '请填写或选择至少一个收件人'; if (!mailSubject.value.trim()) return '请先生成或填写邮件主题'; if (!mailBody.value.trim()) return '请先生成或填写邮件正文'; return '' }

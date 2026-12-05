@@ -132,6 +132,7 @@ export function validateReleaseInput(input) {
   const errors = []
   if (!String(input.projectId || '').trim()) errors.push('请选择项目')
   if (input.requireSelectedVersion && !String(input.selectedWikiTitle || '').trim()) errors.push('请选择要编辑的版本')
+  if (input.requireProductLine && !String(input.productLine || '').trim()) errors.push('请选择型号')
   if (!String(input.versionName || '').trim()) errors.push('请填写版本号')
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(input.releaseDate || '').trim())) errors.push('发布日期格式必须是 YYYY-MM-DD')
   if (!String(input.commit || '').trim()) errors.push('请填写 Commit')

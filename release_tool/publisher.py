@@ -25,7 +25,7 @@ from .release_page import (
 )
 from .release_structure_guard import ensure_release_structure_ready
 
-_SHA_RE = re.compile(r"SHA256:\s*([0-9a-fA-F]{64})")
+_SHA_RE = re.compile(r"SHA256:\s*([0-9a-fA-F]{64})", re.I)
 StageProgress = Callable[[str, str], None]
 
 
@@ -44,25 +44,30 @@ class ReleasePublisher:
         if form.files:
             self._progress(progress, "file", "running")
             try:
-                self._preflight_release(form, logs)
+                self._preflight_release(form, logs, plan=plan)
             except Exception:
                 self._progress(progress, "file", "failed")
                 raise
         else:
-            self._preflight_release(form, logs)
+            self._preflight_release(form, logs, plan=plan)
             self._progress(progress, "file", "skipped")
         if form.wiki_title and not form.files and form.replace_attachments:
             form.replace_attachments = False
             self._log(logs, "编辑版本未选择新附件，自动保留已有附件列表")
-        lock_key = f"{form.project_id}:{form.version_name}".lower()
+        lock_key = f"project:{form.project_id}".lower()
         self._log(logs, "发布控制：申请跨进程发布锁，避免多用户并发覆盖")
         try:
-            with acquire_publish_lock(lock_key):
+            with acquire_publish_lock(lock_key) as lease:
+                lease_lost = getattr(lease, "lease_lost", None)
                 self._log(logs, "发布控制：发布锁获取成功")
-                return self._publish_locked(form, logs, progress, plan)
+                return self._publish_locked(form, logs, progress, plan, lease_lost=lease_lost)
         except PublishLockTimeout as exc:
             self._log(logs, f"发布控制：发布锁获取失败：{exc}")
             raise RedmineError(str(exc)) from exc
+
+    def _check_lease(self, lease_lost: Any) -> None:
+        if lease_lost is not None and lease_lost.is_set():
+            raise PublishLockTimeout("发布锁租约已丢失，已中止后续写入，请检查本次发布结果后重试")
 
     def _publish_locked(
         self,
@@ -70,6 +75,7 @@ class ReleasePublisher:
         logs: list[str] | None = None,
         progress: StageProgress | None = None,
         plan: dict[str, Any] | None = None,
+        lease_lost: Any = None,
     ) -> str:
         try:
             self._progress(progress, "release", "running")
@@ -81,7 +87,7 @@ class ReleasePublisher:
             if linked_pages:
                 self._log(logs, "已为结构页面补上父页面：" + "、".join(linked_pages))
             if self._is_inline_profile(profile):
-                return self._publish_locked_inline(form, index_sync, profile, logs, progress, plan)
+                return self._publish_locked_inline(form, index_sync, profile, logs, progress, plan, lease_lost=lease_lost)
             self._log(logs, f"项目发布结构：{profile.mode}")
             self._validate_category(form, index_sync, profile, logs)
             if plan and plan.get("mode") == "page":
@@ -107,7 +113,7 @@ class ReleasePublisher:
             existing = self.client.get_wiki_page(form.project_id, title)
             existing_text = (existing or {}).get("text", "")
             self._log(logs, f"Wiki 页面：{'编辑已有页面' if existing else '创建新页面'} {title}")
-            old_files = list(plan.get("old_files") or []) if plan and plan.get("mode") == "page" else (parse_release_files(existing_text) if existing_text else [])
+            old_files = parse_release_files(existing_text) if existing_text else []
         except Exception:
             self._progress(progress, "wiki", "failed")
             raise
@@ -136,6 +142,7 @@ class ReleasePublisher:
             raise
 
         try:
+            self._check_lease(lease_lost)
             self._progress(progress, "wiki", "running")
             markdown = build_release_markdown(form, version["id"], linked_files, main_page=profile.main_page)
             comment = "release tool update" if existing else "release tool create"
@@ -169,6 +176,7 @@ class ReleasePublisher:
             raise
 
         try:
+            self._check_lease(lease_lost)
             self._progress(progress, "index", "running")
             index_sync.sync_after_publish(title, markdown, parent_title=parent_title)
             self._log(logs, "版本索引同步完成")
@@ -186,6 +194,7 @@ class ReleasePublisher:
         logs: list[str] | None = None,
         progress: StageProgress | None = None,
         plan: dict[str, Any] | None = None,
+        lease_lost: Any = None,
     ) -> str:
         try:
             structure_label = "多型号项目" if profile.mode == "multi_list" else "单型号项目"
@@ -224,13 +233,11 @@ class ReleasePublisher:
             self._progress(progress, "wiki", "running")
             page = self.client.get_wiki_page(form.project_id, container_page)
             current_text = (page or {}).get("text", "")
-            if plan and plan.get("mode") == "inline":
-                old_files = list(plan.get("old_files") or [])
-            else:
-                old_block = extract_inline_release_block(current_text, old_block_id)
+            old_block = extract_inline_release_block(current_text, old_block_id)
+            old_files = parse_release_files(old_block) if old_block else []
+            if not (plan and plan.get("mode") == "inline"):
                 old_display_version = self._inline_display_version(old_block_id, old_block)
                 new_block_id = self._next_block_id(old_block_id, old_display_version, form.version_name, is_edit)
-                old_files = parse_release_files(old_block) if old_block else []
             if is_edit and old_block_id != new_block_id:
                 self._log(logs, f"内联编辑目标块：{old_block_id} -> {new_block_id}")
             elif is_edit and old_block_id != form.version_name.strip():
@@ -255,6 +262,7 @@ class ReleasePublisher:
             raise
 
         try:
+            self._check_lease(lease_lost)
             base_text = current_text
             if old_block_id and old_block_id != new_block_id:
                 base_text = delete_inline_release_block(base_text, old_block_id)
@@ -297,6 +305,7 @@ class ReleasePublisher:
             raise
 
         try:
+            self._check_lease(lease_lost)
             self._progress(progress, "index", "running")
             index_sync.sync_after_publish(container_page, new_text)
             self._log(logs, "版本索引同步完成")
@@ -350,16 +359,29 @@ class ReleasePublisher:
         category = index_sync._category_by_key(profile, category_key)
         return category.hub if category else None
 
-    def _preflight_release(self, form: ReleaseForm, logs: list[str] | None = None) -> None:
+    def _preflight_release(
+        self,
+        form: ReleaseForm,
+        logs: list[str] | None = None,
+        plan: dict[str, Any] | None = None,
+    ) -> None:
         if not form.files:
             self._log(logs, "发布预检查：未选择新附件，跳过附件内容校验")
             return
         self._log(logs, "发布预检查：校验附件大小并生成 SHA256")
         validate_attachment_batch(form.files)
+        plan_new_files = list((plan or {}).get("new_files") or [])
         files: list[tuple[str, str, AttachmentContent]] = []
-        for filename, description, content in form.files:
-            digest = sha256_hex(content)
+        for idx, (filename, description, content) in enumerate(form.files):
             desc = (description or "").strip()
+            existing_sha = self._sha_from_description(desc)
+            if existing_sha:
+                files.append((filename, desc, content))
+                continue
+            planned_sha = ""
+            if idx < len(plan_new_files) and plan_new_files[idx].get("filename") == filename:
+                planned_sha = str(plan_new_files[idx].get("sha256") or "").strip()
+            digest = planned_sha or sha256_hex(content)
             sha_desc = f"SHA256: {digest}"
             files.append((filename, f"{desc}; {sha_desc}" if desc else sha_desc, content))
         form.files = files
@@ -518,9 +540,13 @@ class ReleasePublisher:
     def _upload_files(self, form: ReleaseForm, version_id: int, logs: list[str] | None = None) -> list[dict]:
         linked: list[dict] = []
         existing_by_name = self._project_files_by_name(form.project_id, version_id)
+        seen_in_batch: set[str] = set()
         if not form.files:
             self._log(logs, "本次未选择新附件，跳过附件上传")
         for filename, description, content in form.files:
+            if filename in seen_in_batch:
+                raise RedmineError(f"同一批次包含重复的附件文件名：{filename}")
+            seen_in_batch.add(filename)
             if content_size(content) <= 0:
                 self._log(logs, f"跳过空附件：{filename}")
                 continue
@@ -538,11 +564,25 @@ class ReleasePublisher:
                 continue
 
             token = self.client.upload_file(filename, content)
-            file_obj = self.client.create_project_file(
-                form.project_id, version_id, filename, token
-            )
+            sha = self._sha_from_description(description)
+            file_desc = f"sha256:{sha}" if sha else ""
+            if file_desc:
+                try:
+                    file_obj = self.client.create_project_file(
+                        form.project_id, version_id, filename, token, description=file_desc
+                    )
+                except TypeError:
+                    file_obj = self.client.create_project_file(
+                        form.project_id, version_id, filename, token
+                    )
+            else:
+                file_obj = self.client.create_project_file(
+                    form.project_id, version_id, filename, token
+                )
             if not self._project_file_url(file_obj, filename):
                 file_obj = self._project_files_by_name(form.project_id, version_id).get(filename, {})
+            if file_obj:
+                existing_by_name[filename] = file_obj
             url = self._project_file_url(file_obj, filename)
             linked.append({"filename": filename, "description": description, "url": url})
             self._log(logs, f"附件上传完成：{filename}")
@@ -563,7 +603,11 @@ class ReleasePublisher:
             if not content_url:
                 raise RedmineError(f"项目文件已存在但无法确认内容：{filename}。请改名后重新上传。")
             self._log(logs, f"同名附件缺少 SHA256 说明，下载旧文件校验：{filename}")
-            old_sha = sha256_hex(self.client.download_content_url(content_url))
+            sha_fn = getattr(self.client, "sha256_content_url", None)
+            if callable(sha_fn):
+                old_sha = sha_fn(content_url)
+            else:
+                old_sha = sha256_hex(self.client.download_content_url(content_url))
         if old_sha.lower() != new_sha.lower():
             raise RedmineError(
                 f"同名附件内容不一致：{filename}。"

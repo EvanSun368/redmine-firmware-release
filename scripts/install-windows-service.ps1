@@ -34,6 +34,9 @@ if ($AllowInsecureHttp) {
 }
 
 & $nssm.Source install $ServiceName $PowerShellExe $startArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "nssm install failed with exit code $LASTEXITCODE"
+}
 & $nssm.Source set $ServiceName AppDirectory $Root
 & $nssm.Source set $ServiceName AppStdout (Join-Path $Root "logs\service-stdout.log")
 & $nssm.Source set $ServiceName AppStderr (Join-Path $Root "logs\service-stderr.log")

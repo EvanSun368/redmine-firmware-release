@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import re
 from typing import Any, Dict, List, Tuple
 from urllib.parse import quote, urlparse
 
@@ -24,6 +26,20 @@ from .release_page import extract_inline_release_block, parse_inline_ref, parse_
 _CREDENTIAL_FIELD = "smtp_" + "password"
 _USER_FIELD = "smtp_user"
 _FROM_FIELD = "smtp_from"
+_REDMINE_ATTACHMENT_PATH_RE = re.compile(r"^/attachments/download/\d+/[^/]+$")
+
+
+def _reject_header_newlines(value: str, label: str) -> None:
+    if "\r" in value or "\n" in value:
+        raise EmailSendError(f"{label}不能包含换行符")
+
+
+def _supports_max_bytes(download_fn: Any) -> bool:
+    try:
+        params = inspect.signature(download_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "max_bytes" in params
 
 
 def _setting_value(values: Dict[str, Any], key: str, default: Any = "") -> Any:
@@ -88,12 +104,18 @@ def validate_notice_preflight(
     mail_subject: str,
     mail_body: str,
 ) -> Tuple[str, List[str], List[str]]:
+    _reject_header_newlines(mail_subject or "", "邮件主题")
     scope, to_addrs, cc_addrs = validate_notice_fields(mail_scope, mail_to, mail_cc, mail_subject, mail_body)
+    for addr in to_addrs:
+        _reject_header_newlines(addr or "", "收件人邮箱")
+    for addr in cc_addrs:
+        _reject_header_newlines(addr or "", "抄送邮箱")
     settings, _allowed_to, _allowed_cc = build_email_settings(session, scope)
     if not settings.smtp_host:
         raise EmailSendError("请先填写 SMTP 服务器")
     if not settings.smtp_from:
         raise EmailSendError("请先填写发件人邮箱")
+    _reject_header_newlines(settings.smtp_from or "", "发件人邮箱")
     return scope, to_addrs, cc_addrs
 
 
@@ -105,17 +127,27 @@ def _format_bytes(size: int) -> str:
     return f"{size} B"
 
 
+def _validate_attachment_path(path: str, filename: str) -> str:
+    parsed = urlparse(path)
+    normalized = parsed.path or ""
+    leaf = normalized.rsplit("/", 1)[-1]
+    if not _REDMINE_ATTACHMENT_PATH_RE.fullmatch(normalized) or leaf in {".", ".."} or "\\" in normalized:
+        raise EmailSendError(f"固件附件下载地址无效：{filename}。未发送邮件。")
+    if parsed.query:
+        return f"{normalized}?{parsed.query}"
+    return normalized
+
+
 def _redmine_attachment_path(base_url: str, content_url: str, filename: str) -> str:
     value = (content_url or "").strip()
     if value.startswith("/") and not value.startswith("//"):
-        return value
+        return _validate_attachment_path(value, filename)
     parsed = urlparse(value)
     base = urlparse(base_url or "")
     same_host = parsed.netloc.lower() == (base.netloc or "").lower()
     if parsed.scheme in {"http", "https"} and same_host and parsed.path.startswith("/"):
-        if parsed.query:
-            return f"{parsed.path}?{parsed.query}"
-        return parsed.path
+        candidate = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+        return _validate_attachment_path(candidate, filename)
     raise EmailSendError(f"固件附件下载地址不在当前 Redmine：{filename}。未发送邮件。")
 
 
@@ -154,22 +186,28 @@ def load_published_mail_attachments(
         raise EmailSendError(f"固件附件缺少下载地址：{'、'.join(missing)}。未发送邮件。")
 
     rows: List[Tuple[str, str, bytes]] = []
+    total_bytes = 0
+    accepts_max_bytes = _supports_max_bytes(client.download_content_url)
     for item in files:
         filename = str(item.get("filename") or "")
         path = _redmine_attachment_path(client.base_url, str(item.get("url") or ""), filename)
+        remaining = max(0, MAX_MAIL_ATTACHMENT_BYTES - total_bytes)
         try:
-            content = client.download_content_url(path)
+            if accepts_max_bytes:
+                content = client.download_content_url(path, max_bytes=remaining)
+            else:
+                content = client.download_content_url(path)
         except RedmineError as exc:
             raise EmailSendError(f"下载固件附件失败：{filename}。{exc}。未发送邮件。") from exc
         if not content:
             raise EmailSendError(f"固件附件为空：{filename}。未发送邮件。")
+        total_bytes += len(content)
         rows.append((filename, str(item.get("description") or ""), content))
 
-    total = sum(len(content) for _filename, _description, content in rows)
-    if total > MAX_MAIL_ATTACHMENT_BYTES:
+    if total_bytes > MAX_MAIL_ATTACHMENT_BYTES:
         names = "、".join(filename for filename, _description, _content in rows)
         raise EmailSendError(
-            f"邮件附件总大小超过限制：{names} 合计 {_format_bytes(total)}，最大 {_format_bytes(MAX_MAIL_ATTACHMENT_BYTES)}。未发送邮件。"
+            f"邮件附件总大小超过限制：{names} 合计 {_format_bytes(total_bytes)}，最大 {_format_bytes(MAX_MAIL_ATTACHMENT_BYTES)}。未发送邮件。"
         )
     return rows
 

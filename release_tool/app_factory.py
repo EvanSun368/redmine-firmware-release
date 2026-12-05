@@ -20,6 +20,7 @@ from .release_catalog_api import register_release_catalog_routes
 from .release_ops_api import register_release_ops_routes
 from .release_publish_api import register_release_publish_routes
 from .session_guard import register_session_guard
+from .system_update_api import register_system_update_routes
 from .wiki_config_api import register_wiki_config_routes
 
 
@@ -54,6 +55,7 @@ def create_app():
     register_release_publish_routes(app)
     register_wiki_config_routes(app)
     register_issue_import_routes(app)
+    register_system_update_routes(app)
     move_frontend_routes_to_end(app)
     return app
 
