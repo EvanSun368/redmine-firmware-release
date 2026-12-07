@@ -93,10 +93,12 @@ test('buildMailBody generates structured pure Chinese templates for internal and
     '修复音频异常',
     { projectName: '智能终端固件', productLine: 'DP580' }
   )
-  assert.match(externalBody, /^尊敬的客户\/合作伙伴，您好：/)
-  assert.match(externalBody, /【技术支持】/)
-  assert.match(externalBody, /顺颂商祺！/)
-  assert.doesNotMatch(externalBody, /abc1234|代码提交|wiki_url|files_url|Redmine/)
+  assert.match(externalBody, /^固件版本已发布，请查收。/)
+  assert.match(externalBody, /\n版本：V5\.3\.8\.3 20260705\n/)
+  assert.match(externalBody, /\n发布日期：2026-07-05\n/)
+  assert.match(externalBody, /\n变更说明：\n1\. 修复音频异常\n/)
+  assert.match(externalBody, /\n附件：\n（本次邮件未附加文件，请联系相关人员获取固件文件）$/)
+  assert.doesNotMatch(externalBody, /abc1234|代码提交|wiki_url|files_url|Redmine|尊敬的/)
 })
 
 test('buildMailSubject and buildMailBody support pure English templates without Chinese text', () => {
@@ -135,8 +137,10 @@ test('buildMailSubject and buildMailBody support pure English templates without 
     '',
     { lang: 'en' }
   )
-  assert.match(enExternalBody, /^Dear Valued Customer \/ Partner,/)
-  assert.match(enExternalBody, /\[Technical Support\]/)
-  assert.match(enExternalBody, /Best regards,$/)
+  assert.match(enExternalBody, /^A new firmware version has been released\. Please find the details below\./)
+  assert.match(enExternalBody, /\nVersion: V5\.3\.8\.3 20260705\n/)
+  assert.match(enExternalBody, /\nRelease Date: 2026-07-05\n/)
+  assert.match(enExternalBody, /\nChangelog:\n\(None\)\n/)
+  assert.match(enExternalBody, /\nAttachments:\n\(No firmware files attached\./)
   assert.doesNotMatch(enExternalBody, /[\u4e00-\u9fa5]|abc1234|Commit:|wiki_url|files_url/)
 })
