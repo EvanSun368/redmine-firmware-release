@@ -25,10 +25,18 @@ export function formatBytes(size: number): string
 export function duplicateFileNames(files: File[]): Set<string>
 export function selectedFileRows(files: File[]): Array<{ name: string; size: number; sizeText: string; duplicate: boolean }>
 export function totalFileSize(files: File[]): number
-export function releaseNameFromAttachments(names: string[], fallbackVersion: string, fallbackDate: string): string
+export type MailLang = 'zh' | 'en'
+
+export function releaseNameFromAttachments(names: string[], fallbackVersion: string, fallbackDate: string, lang?: MailLang): string
 export function publishedAttachmentIssue(files: Array<{ filename?: string; url?: string | null }>): string
-export function buildMailSubject(scope: string, names: string[], versionName: string, releaseDate: string): string
-export function buildMailBody(scope: string, names: string[], versionName: string, releaseDate: string, commit: string, changelogText: string): string
+export type MailBodyOptions = {
+  projectName?: string
+  productLine?: string
+  lang?: MailLang
+}
+
+export function buildMailSubject(scope: string, names: string[], versionName: string, releaseDate: string, lang?: MailLang): string
+export function buildMailBody(scope: string, names: string[], versionName: string, releaseDate: string, commit: string, changelogText: string, options?: MailBodyOptions): string
 export function validateReleaseInput(input: ReleaseValidationInput): string[]
 export function friendlyReleaseError(message: string): string
 export function hasReleaseDraft(input: ReleaseValidationInput): boolean

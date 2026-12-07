@@ -25,6 +25,10 @@
       </el-input>
       <el-input v-model="mailBody" :disabled="sending" class="full-row" type="textarea" :rows="10" placeholder="邮件正文" @input="mailContentEdited = true" />
       <div class="full-row toolbar">
+        <el-radio-group v-model="mailLang" :disabled="sending" size="small" @change="onLangChange">
+          <el-radio-button label="zh">中文模板</el-radio-button>
+          <el-radio-button label="en">English</el-radio-button>
+        </el-radio-group>
         <el-button :disabled="sending" @click="resetMailContent">重新生成邮件内容</el-button>
       </div>
     </div>
@@ -61,6 +65,7 @@ const emit = defineEmits<{
 
 const sending = ref(false)
 const mailScope = ref('internal')
+const mailLang = ref<'zh' | 'en'>('zh')
 const contactsTo = ref<string[]>([])
 const contactsCc = ref<string[]>([])
 const contactPeople = ref<Array<{ name: string; email: string }>>([])
@@ -89,7 +94,7 @@ function contactLabel(email: string): string {
   return email
 }
 function applyContactTemplates() { const selected = contactTemplates.value.filter((item) => selectedTemplateNames.value.includes(item.name)); mailTo.value = mergeEmails(selected.map((item) => item.contacts_to.map((contact) => contact.email))); mailCc.value = mergeEmails(selected.map((item) => item.contacts_cc.map((contact) => contact.email))) }
-function generateMailContent() { mailSubject.value = buildMailSubject(mailScope.value, attachmentNames.value, props.versionName, props.releaseDate); mailBody.value = buildMailBody(mailScope.value, attachmentNames.value, props.versionName, props.releaseDate, props.commit, props.changelog) }
+function generateMailContent() { mailSubject.value = buildMailSubject(mailScope.value, attachmentNames.value, props.versionName, props.releaseDate, mailLang.value); mailBody.value = buildMailBody(mailScope.value, attachmentNames.value, props.versionName, props.releaseDate, props.commit, props.changelog, { lang: mailLang.value }) }
 function resetMailContent() { mailContentEdited.value = false; generateMailContent() }
 async function loadContacts() {
   const reqId = ++contactsReqId
@@ -109,10 +114,11 @@ async function loadContacts() {
   }
 }
 function onScopeChange() { if (!mailContentEdited.value) generateMailContent(); loadContacts() }
+function onLangChange() { if (!mailContentEdited.value) generateMailContent() }
 function buildFormData(): FormData { const data = new FormData(); data.append('project_id', props.projectId); data.append('wiki_title', props.wikiTitle); data.append('version_name', props.versionName); data.append('mail_scope', mailScope.value); data.append('mail_to', [mailTo.value.join(','), manualMailTo.value].filter(Boolean).join(',')); data.append('mail_cc', [mailCc.value.join(','), manualMailCc.value].filter(Boolean).join(',')); data.append('mail_subject', mailSubject.value); data.append('mail_body', mailBody.value); data.append('send_type', 'resend'); return data }
 function noticeError(): string { if (!props.projectId.trim()) return '请选择项目'; if (!props.wikiTitle.trim()) return '请选择要补发邮件的版本'; if (!mergeEmails([mailTo.value, splitEmails(manualMailTo.value)]).length) return '请填写或选择至少一个收件人'; if (!mailSubject.value.trim()) return '请先生成或填写邮件主题'; if (!mailBody.value.trim()) return '请先生成或填写邮件正文'; return '' }
 async function submit() { if (sending.value) return; if (attachmentIssue.value) { ElMessage.warning(attachmentIssue.value); return } const error = noticeError(); if (error) { ElMessage.warning(error); return } sending.value = true; try { const result = await sendReleaseNotice(buildFormData()); emit('sent', result); emit('update:modelValue', false) } catch (error) { const message = friendlyReleaseError(errorMessage(error)); const logs = errorLogs(error); emit('failed', { message, logs: logs.length ? logs : [`补发邮件失败：${message}`] }); ElMessage.error(message) } finally { sending.value = false } }
-watch(() => props.modelValue, (open) => { if (!open) return; mailContentEdited.value = false; manualMailTo.value = ''; manualMailCc.value = ''; mailScope.value = props.scopes[0]?.value || 'internal'; generateMailContent(); loadContacts() })
+watch(() => props.modelValue, (open) => { if (!open) return; mailContentEdited.value = false; manualMailTo.value = ''; manualMailCc.value = ''; mailScope.value = props.scopes[0]?.value || 'internal'; mailLang.value = 'zh'; generateMailContent(); loadContacts() })
 </script>
 
 <style scoped>

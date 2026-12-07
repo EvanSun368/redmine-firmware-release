@@ -63,6 +63,10 @@
         </el-input>
         <el-input v-model="mailBody" :disabled="busy" class="full-row" type="textarea" :rows="10" placeholder="邮件正文" @input="mailContentEdited = true" />
         <div class="full-row toolbar">
+          <el-radio-group v-model="mailLang" :disabled="busy" size="small">
+            <el-radio-button label="zh">中文模板</el-radio-button>
+            <el-radio-button label="en">English</el-radio-button>
+          </el-radio-group>
           <el-button :disabled="busy" @click="resetMailContent">重新生成邮件内容</el-button>
         </div>
       </div>
@@ -119,6 +123,7 @@ const canRetryNotice = ref(false)
 const lastPublishedTitle = ref('')
 const noticeEnabled = ref(false)
 const mailScope = ref('internal')
+const mailLang = ref<'zh' | 'en'>('zh')
 const contactsTo = ref<string[]>([])
 const contactsCc = ref<string[]>([])
 const contactPeople = ref<ContactPerson[]>([])
@@ -186,6 +191,7 @@ watch(
     noticeEnabled.value,
     projectId.value,
     mailScope.value,
+    mailLang.value,
     form.version_name,
     form.release_date,
     form.commit,
@@ -305,15 +311,24 @@ function attachmentNames(): string[] {
   return selectedFiles.value.map((file) => file.name).filter(Boolean)
 }
 
+function selectedProjectName(): string {
+  return props.projects.find((item) => item.identifier === projectId.value)?.name || ''
+}
+
 function generateMailContent() {
-  mailSubject.value = buildMailSubject(mailScope.value, attachmentNames(), form.version_name, form.release_date)
+  mailSubject.value = buildMailSubject(mailScope.value, attachmentNames(), form.version_name, form.release_date, mailLang.value)
   mailBody.value = buildMailBody(
     mailScope.value,
     attachmentNames(),
     form.version_name,
     form.release_date,
     form.commit,
-    form.changelog
+    form.changelog,
+    {
+      projectName: selectedProjectName(),
+      productLine: form.product_line,
+      lang: mailLang.value,
+    }
   )
 }
 

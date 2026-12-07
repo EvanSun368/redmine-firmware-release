@@ -82,7 +82,11 @@ export function totalFileSize(files) {
   return (files || []).reduce((sum, file) => sum + Number(file?.size || 0), 0)
 }
 
-export function releaseNameFromAttachments(names, fallbackVersion, fallbackDate) {
+function normalizeMailLang(lang) {
+  return lang === 'en' ? 'en' : 'zh'
+}
+
+export function releaseNameFromAttachments(names, fallbackVersion, fallbackDate, lang = 'zh') {
   const models = []
   let parsedVersion = ''
   let parsedDate = ''
@@ -101,7 +105,12 @@ export function releaseNameFromAttachments(names, fallbackVersion, fallbackDate)
     }
   })
   const cleanModels = uniqueItems(models)
-  const modelText = cleanModels.length > 4 ? `${cleanModels.slice(0, 4).join('/')} 等${cleanModels.length}个机型` : cleanModels.join('/')
+  const isEn = normalizeMailLang(lang) === 'en'
+  const modelText = cleanModels.length > 4
+    ? isEn
+      ? `${cleanModels.slice(0, 4).join('/')} (${cleanModels.length} models)`
+      : `${cleanModels.slice(0, 4).join('/')} 等${cleanModels.length}个机型`
+    : cleanModels.join('/')
   return [modelText, parsedVersion || fallbackVersion, parsedDate || String(fallbackDate || '').replace(/-/g, '')].filter(Boolean).join(' ')
 }
 
@@ -113,19 +122,140 @@ export function publishedAttachmentIssue(files) {
   return ''
 }
 
-export function buildMailSubject(scope, names, versionName, releaseDate) {
-  const releaseName = releaseNameFromAttachments(names, versionName, releaseDate)
-  return scope === 'external' ? `Firmware Release ${releaseName}` : `固件版本发布 ${releaseName}`
+const MAIL_COPY = {
+  zh: {
+    subjectInternal: '【固件版本发布】',
+    subjectExternal: '【固件发布通知】',
+    subjectFallback: '版本发布通知',
+    emptyField: '（未填写）',
+    emptyChangelog: '（无）',
+    noFilesInternal: '（本次邮件未附带固件文件，请前往项目文件库查看或下载。）',
+    noFilesExternal: '（本次邮件未附带固件文件，如需获取请联系您的专属对接人或技术支持。）',
+    projectLabel: '所属项目：',
+    productLineLabel: '适用型号：',
+    versionLabel: '发布版本：',
+    dateLabel: '发布日期：',
+    commitLabel: '代码提交：',
+    infoHeading: '【版本信息】',
+    changelogHeading: '【变更说明】',
+    attachmentsHeading: '【附件清单】',
+    internalGreeting: '各位同事，大家好：',
+    internalIntro: '本次固件版本已完成发布，具体信息如下，请知悉。',
+    linksHeading: '【相关链接】',
+    wikiLabel: '版本说明页：{{wiki_url}}',
+    filesLabel: '项目文件库：{{files_url}}',
+    internalClosing: '如有问题，请及时反馈沟通。',
+    externalGreeting: '尊敬的客户/合作伙伴，您好：',
+    externalIntro: '我们已完成新版固件的发布，现将版本信息及变更内容同步如下，请查收。',
+    supportHeading: '【技术支持】',
+    supportBody: '如在升级或使用过程中遇到任何问题，或需要进一步的技术支持，欢迎随时与我们联系。',
+    externalClosing: '顺颂商祺！',
+  },
+  en: {
+    subjectInternal: '[Firmware Release] ',
+    subjectExternal: '[Firmware Release Notice] ',
+    subjectFallback: 'Release Notification',
+    emptyField: 'N/A',
+    emptyChangelog: '(None)',
+    noFilesInternal: '(No firmware files attached. Please check the project files repository.)',
+    noFilesExternal: '(No firmware files attached. Please contact your representative or technical support to obtain the files.)',
+    projectLabel: 'Project: ',
+    productLineLabel: 'Model: ',
+    versionLabel: 'Version: ',
+    dateLabel: 'Release Date: ',
+    commitLabel: 'Commit: ',
+    infoHeading: '[Release Information]',
+    changelogHeading: '[Changelog]',
+    attachmentsHeading: '[Attachments]',
+    internalGreeting: 'Dear Team,',
+    internalIntro: 'A new firmware version has been released. Please find the details below.',
+    linksHeading: '[Links]',
+    wikiLabel: 'Release Notes: {{wiki_url}}',
+    filesLabel: 'Project Files: {{files_url}}',
+    internalClosing: 'Please let us know if you have any questions.',
+    externalGreeting: 'Dear Valued Customer / Partner,',
+    externalIntro: 'We are pleased to announce the release of a new firmware version. Please find the details below.',
+    supportHeading: '[Technical Support]',
+    supportBody: 'If you encounter any issues during upgrading or usage, or require further assistance, please feel free to contact us.',
+    externalClosing: 'Best regards,',
+  },
 }
 
-export function buildMailBody(scope, names, versionName, releaseDate, commit, changelogText) {
-  const releaseName = releaseNameFromAttachments(names, versionName, releaseDate)
-  const changelog = changelogLines(changelogText).map((item, index) => `${index + 1}. ${item}`).join('\n') || '（无）'
-  const attachments = (names || []).map((name) => `- ${name}`).join('\n') || (scope === 'external' ? '（本次邮件未附加文件，请联系相关人员获取固件文件）' : '（本次邮件未附加文件，请查看 Redmine 项目文件）')
-  if (scope === 'external') {
-    return ['固件版本已发布，请查收。', '', `版本：${releaseName}`, `发布日期：${releaseDate}`, '', `变更说明：\n${changelog}`, '', `附件：\n${attachments}`].join('\n')
+export function buildMailSubject(scope, names, versionName, releaseDate, lang = 'zh') {
+  const mailLang = normalizeMailLang(lang)
+  const copy = MAIL_COPY[mailLang]
+  const releaseName = releaseNameFromAttachments(names, versionName, releaseDate, mailLang)
+  const prefix = scope === 'external' ? copy.subjectExternal : copy.subjectInternal
+  return releaseName ? `${prefix}${releaseName}` : `${prefix}${copy.subjectFallback}`
+}
+
+export function buildMailBody(scope, names, versionName, releaseDate, commit, changelogText, options = {}) {
+  const mailLang = normalizeMailLang(options?.lang)
+  const copy = MAIL_COPY[mailLang]
+  const releaseName = releaseNameFromAttachments(names, versionName, releaseDate, mailLang) || String(versionName || '').trim() || copy.emptyField
+  const projectName = String(options?.projectName || '').trim()
+  const productLine = String(options?.productLine || '').trim()
+  const dateText = String(releaseDate || '').trim() || copy.emptyField
+  const commitText = String(commit || '').trim() || copy.emptyField
+  const changelog = changelogLines(changelogText).map((item, index) => `${index + 1}. ${item}`).join('\n') || copy.emptyChangelog
+  const fileNames = (names || []).map((name) => String(name || '').trim()).filter(Boolean)
+  const attachments = fileNames.length
+    ? fileNames.map((name) => `- ${name}`).join('\n')
+    : scope === 'external'
+      ? copy.noFilesExternal
+      : copy.noFilesInternal
+
+  const infoLines = []
+  if (projectName) infoLines.push(`- ${copy.projectLabel}${projectName}`)
+  if (productLine) infoLines.push(`- ${copy.productLineLabel}${productLine}`)
+  infoLines.push(`- ${copy.versionLabel}${releaseName}`)
+  infoLines.push(`- ${copy.dateLabel}${dateText}`)
+  if (scope !== 'external') {
+    infoLines.push(`- ${copy.commitLabel}${commitText}`)
   }
-  return ['固件版本已发布。', '', `版本：${releaseName}`, `发布日期：${releaseDate}`, `Commit：${commit}`, '', `变更说明：\n${changelog}`, '', `附件：\n${attachments}`, '', 'Wiki：{{wiki_url}}', '项目文件：{{files_url}}'].join('\n')
+
+  if (scope === 'external') {
+    return [
+      copy.externalGreeting,
+      '',
+      copy.externalIntro,
+      '',
+      copy.infoHeading,
+      ...infoLines,
+      '',
+      copy.changelogHeading,
+      changelog,
+      '',
+      copy.attachmentsHeading,
+      attachments,
+      '',
+      copy.supportHeading,
+      copy.supportBody,
+      '',
+      copy.externalClosing,
+    ].join('\n')
+  }
+
+  return [
+    copy.internalGreeting,
+    '',
+    copy.internalIntro,
+    '',
+    copy.infoHeading,
+    ...infoLines,
+    '',
+    copy.changelogHeading,
+    changelog,
+    '',
+    copy.attachmentsHeading,
+    attachments,
+    '',
+    copy.linksHeading,
+    `- ${copy.wikiLabel}`,
+    `- ${copy.filesLabel}`,
+    '',
+    copy.internalClosing,
+  ].join('\n')
 }
 
 export function validateReleaseInput(input) {
